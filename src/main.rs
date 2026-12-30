@@ -1,8 +1,8 @@
 mod config;
-pub mod delivery;
-pub mod image;
+mod delivery;
+mod image;
 mod server;
-pub mod vips;
+mod vips;
 
 use config::Config;
 use std::error::Error;

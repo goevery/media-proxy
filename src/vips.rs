@@ -2,25 +2,29 @@
 
 mod ffi;
 
-pub use ffi::init;
+pub(crate) use ffi::init;
 
 /// Limits enforced while reading the input header and writing the encoded result.
 #[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    pub max_input_dimension: u32,
-    pub max_input_pixels: u64,
-    pub max_output_bytes: usize,
+pub(crate) struct Limits {
+    pub(crate) max_input_dimension: u32,
+    pub(crate) max_input_pixels: u64,
+    pub(crate) max_output_bytes: usize,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "not yet served by the HTTP stub")
+)]
 #[derive(Debug)]
-pub struct Webp {
-    pub bytes: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
+pub(crate) struct Webp {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
+pub(crate) enum Error {
     Initialization,
     InvalidImage,
     LimitExceeded,
@@ -41,7 +45,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Fit an oriented JPEG within both bounds without enlarging it, then encode WebP.
-pub fn jpeg_to_webp(
+pub(crate) fn jpeg_to_webp(
     input: &[u8],
     max_width: u32,
     max_height: u32,

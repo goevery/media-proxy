@@ -3,24 +3,25 @@
 use crate::image::MAX_OUTPUT_DIMENSION;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-pub struct DeliveryRequest<'a> {
-    pub alias: &'a str,
-    pub object: String,
+#[cfg_attr(not(test), expect(dead_code, reason = "the stub only validates paths"))]
+pub(crate) struct DeliveryRequest<'a> {
+    alias: &'a str,
+    object: String,
     /// `None` requests Raw delivery.
-    pub transformation: Option<ImageTransformation>,
-    pub disposition: Option<Disposition>,
-    pub filename: Option<String>,
+    transformation: Option<ImageTransformation>,
+    disposition: Option<Disposition>,
+    filename: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct ImageTransformation {
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub format: ImageFormat,
+struct ImageTransformation {
+    width: Option<u32>,
+    height: Option<u32>,
+    format: ImageFormat,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ImageFormat {
+enum ImageFormat {
     Jpeg,
     Png,
     Webp,
@@ -28,13 +29,13 @@ pub enum ImageFormat {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Disposition {
+enum Disposition {
     Inline,
     Attachment,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ParseError {
+pub(crate) enum ParseError {
     NotDelivery,
     InvalidPath,
     Unacceptable,
@@ -42,7 +43,7 @@ pub enum ParseError {
 
 impl<'a> DeliveryRequest<'a> {
     /// Parse the original URI path, without percent-decoding or normalizing it.
-    pub fn parse(path: &'a str) -> Result<Self, ParseError> {
+    pub(crate) fn parse(path: &'a str) -> Result<Self, ParseError> {
         use ParseError::{InvalidPath, NotDelivery};
 
         let mut parts = path.strip_prefix('/').ok_or(NotDelivery)?.split('/');

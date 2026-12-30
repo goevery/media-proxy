@@ -25,7 +25,7 @@ unsafe extern "C" {
 }
 
 /// Initialize once before starting worker threads. libvips lives until process exit.
-pub fn init() -> Result<(), Error> {
+pub(crate) fn init() -> Result<(), Error> {
     static INIT: OnceLock<Result<(), Error>> = OnceLock::new();
     *INIT.get_or_init(|| {
         // SAFETY: OnceLock serializes initialization with every caller below.

@@ -10,7 +10,11 @@ const PROCESSING_LIMITS: vips::Limits = vips::Limits {
     max_output_bytes: 10 * 1024 * 1024,
 };
 
-pub fn jpeg_to_webp(
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "not yet called by the HTTP stub")
+)]
+pub(crate) fn jpeg_to_webp(
     input: &[u8],
     max_width: u32,
     max_height: u32,

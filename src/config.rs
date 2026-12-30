@@ -1,11 +1,11 @@
 use std::{env, net::SocketAddr};
 
-pub struct Config {
-    pub listen_addr: SocketAddr,
+pub(crate) struct Config {
+    pub(crate) listen_addr: SocketAddr,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self, &'static str> {
+    pub(crate) fn from_env() -> Result<Self, &'static str> {
         Self::load(env::var)
     }
 

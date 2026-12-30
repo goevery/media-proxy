@@ -5,7 +5,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub async fn serve_connection(stream: impl AsyncRead + AsyncWrite + Unpin) -> hyper::Result<()> {
+pub(crate) async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> hyper::Result<()> {
     let handler = service_fn(|request| std::future::ready(Ok::<_, Infallible>(handle(request))));
     http2::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(stream), handler)
