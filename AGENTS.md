@@ -14,6 +14,14 @@ Keep Raw streaming and Image Transformations independent. Preserve backpressure,
 
 Separate proxy policy from image processing. Isolate libvips behind a safe Rust API, make buffer ownership explicit, and avoid unnecessary copies across the FFI boundary.
 
+## Coding standards
+
+Organize the code you touch so readers can follow the workflow from overview to detail. Start each file with shared constants and types, then show the public API and how it coordinates the work before introducing private helpers. When tests share the file, place them last.
+
+Within each function, keep related statements together and use blank lines to mark the transition from one step to the next. This includes the start of a new step after a control-flow block and the final result or error after other work.
+
+Expose only what callers need and make the dependencies behind that API explicit. Keep shared rules beside the data they govern so callers can reuse them without depending on a particular platform or external service.
+
 ## Documentation
 
 Update each affected document in the same change, writing for its audience.
@@ -24,7 +32,7 @@ Update each affected document in the same change, writing for its audience.
 
 ## Verification
 
-Keep tests beside the code they exercise. Reserve `test/` for shared fixtures and integration tests.
+Keep tests beside the code they exercise. Reserve `test/` for shared fixtures and integration tests. Pass time explicitly to time-dependent rules so tests can exercise expiration boundaries with a fixed clock.
 
 Check code changes with rustfmt, Clippy, and Cargo tests. Verify release builds after native or build changes. Test Image Transformations with real codecs and compare decoded results. Follow the release criteria in `spec.md`.
 
