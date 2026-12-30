@@ -1,10 +1,12 @@
 # GoEvery Media Proxy
 
-A self-hosted proxy for sharing private media from Google Cloud Storage through
-Cloud CDN without making your bucket public or sending files through your app.
+Share private media from Google Cloud Storage through Cloud CDN without making
+your bucket public or sending files through your app. The proxy targets Cloud Run
+behind a global external Application Load Balancer with a serverless network
+endpoint group (NEG).
 
-> **In development.** The server exposes health checks and recognizes media
-> paths. It doesn’t yet verify Signed URLs, read from storage, or serve files.
+> **In development.** The server recognizes media paths but doesn’t yet verify
+> Signed URLs, read from storage, or serve files.
 
 ## Run locally
 
@@ -15,6 +17,16 @@ credentials are needed.
 ```sh
 cargo run --locked
 ```
+
+The origin accepts only cleartext HTTP/2 (`h2c`). Test it directly with an
+HTTP/2-enabled curl in another terminal:
+
+```sh
+curl -i --http2-prior-knowledge http://127.0.0.1:8787/photos/cGhvdG8uanBn/raw
+```
+
+Expect `HTTP/2 501` and `{"error":"not_implemented"}`. Recipients connect to
+the load balancer over HTTPS and don’t need to use `h2c`.
 
 ## Configuration
 
@@ -31,12 +43,14 @@ invalid address prevents startup. To listen on a different local port:
 LISTEN_ADDR=127.0.0.1:9000 cargo run --locked
 ```
 
+On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
+(e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
+opens its socket only after initialization and has no health endpoints.
+
 ## HTTP API
 
 | Endpoint | Purpose | Current response |
 | --- | --- | --- |
-| `GET /livez` | Is the server running? | `200 OK`, empty body |
-| `GET /readyz` | Can the server deliver media? | `503 Service Unavailable`, empty body |
 | `GET /{alias}/{object}/raw` | File exactly as stored | `501 Not Implemented` |
 | `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `501 Not Implemented` |
 | `GET /{alias}/{object}/image/{options}` | Resized or converted image | `501 Not Implemented` |

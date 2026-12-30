@@ -1,10 +1,12 @@
-GoEvery’s media proxy is a stateless Rust origin for private media stored in Google Cloud Storage and delivered through Cloud CDN.
+GoEvery’s media proxy is a stateless Rust origin for private media in Google Cloud Storage. Target one deployment: Cloud CDN on a global external Application Load Balancer, a serverless NEG, and Cloud Run. The container accepts only cleartext HTTP/2 (`h2c`).
 
 Before exploring the codebase, read `GLOSSARY.md` and the relevant architectural decisions in `docs/adr/`. Use the glossary’s vocabulary and flag any conflicts with those decisions.
 
 ## Design principles
 
 **Backward compatibility is not a goal.** Choose the design you’d use today. Replace obsolete APIs outright and update callers, tests, and documentation together.
+
+Finish startup validation and initialization before listening. Cloud Run uses the listening socket as its startup signal.
 
 Authorize each Delivery at the origin independently of Cloud CDN. Keep Signed URLs, credentials, and private media identifiers out of logs and errors.
 

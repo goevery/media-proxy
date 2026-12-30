@@ -2,7 +2,7 @@
 
 The proxy lets a Signing Application share private media without making a bucket public, exposing storage credentials or routing every byte through the application. A **Delivery** either streams a **Raw** file unchanged or applies an **Image Transformation** on demand.
 
-The only supported storage and CDN are Google Cloud Storage (GCS) and Google Cloud CDN. This specification defines the [two delivery phases](#image-transformations). The [infrastructure proof of concept](#infrastructure-proof-of-concept) must verify the reference deployment before product implementation.
+Support one deployment: a global external Application Load Balancer with Cloud CDN routes requests through a serverless network endpoint group (NEG) to Cloud Run. The proxy reads private objects from Google Cloud Storage (GCS). Complete the [infrastructure proof of concept](#infrastructure-proof-of-concept) before implementing media delivery.
 
 See the [glossary](GLOSSARY.md) and the decisions on [native authorization](docs/adr/0001-native-cloud-cdn-authorization.md), [origin validation](docs/adr/0002-independent-origin-signature-validation.md) and [path-based Delivery options](docs/adr/0003-path-based-delivery-options.md).
 
@@ -169,7 +169,9 @@ Local benchmarks showed that shrink-on-load and buffer ownership mattered more t
 
 ## Runtime and operations
 
-Ship one self-hostable Rust container. Use Tokio and Hyper for asynchronous streaming. In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
+Ship one Rust container using Tokio and Hyper for asynchronous streaming. Configure Cloud Run for [end-to-end HTTP/2](https://docs.cloud.google.com/run/docs/configuring/http2). The container accepts only cleartext HTTP/2 (`h2c`), independently of the recipient’s HTTPS protocol. The PoC confirmed that this preserves `Content-Length` for streams larger than 32 MiB, which failed on Cloud Run’s HTTP/1 port.
+
+In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
 
 Configure the service through environment variables. Validate the public hostname, Bucket Alias mappings, named keys, encoding profiles and limits at startup. Fail startup on malformed configuration, duplicate aliases, invalid keys or inconsistent limits. Changes require restart or redeployment, not a management API or hot reload.
 
@@ -207,10 +209,11 @@ For errors detected before sending headers, return a small JSON body with a stab
 | `503` | Capacity exhausted or queue wait expired |
 | `504` | Upstream or processing deadline exceeded |
 
-### Health and logging
+### Startup and logging
 
-- Unsigned `GET /livez` checks that the process is alive. `GET /readyz` checks that configuration and image processing are initialized. Return `200` on success and `503` otherwise, without GCS calls or diagnostic details. Keep both paths off the public media route.
-- Emit one [Google Cloud structured log](https://docs.cloud.google.com/logging/docs/structured-logging.md.txt) JSON object per line to stdout. Use `severity`, `message`, safe `httpRequest` fields and `logging.googleapis.com/trace` when available. Omit `httpRequest.requestUrl`. Include operation, timings, sizes and output format as applicable. Never log Signed URLs, query strings, object names, filenames or credentials, including in errors.
+Validate configuration and initialize libvips before binding the listening socket. Exit on failure. Use Cloud Run’s [TCP startup probe](https://docs.cloud.google.com/run/docs/configuring/healthchecks) without separate liveness or readiness probes. The proxy exposes no health endpoints.
+
+Emit one [Google Cloud structured log](https://docs.cloud.google.com/logging/docs/structured-logging.md.txt) JSON object per line to stdout. Use `severity`, `message`, safe `httpRequest` fields and `logging.googleapis.com/trace` when available. Omit `httpRequest.requestUrl`. Include operation, timings, sizes and output format as applicable. Never log Signed URLs, query strings, object names, filenames or credentials, including in errors.
 
 ## Caching and deployment
 
@@ -227,10 +230,11 @@ The following are **infrastructure recommendations**, not proxy features:
 
 ### Infrastructure proof of concept
 
-Before implementing the proxy, use a disposable diagnostic origin in `every-media-proxy-poc`. The candidate topology is a global external Application Load Balancer with a Cloud CDN-enabled backend service, a serverless network endpoint group and Cloud Run. Manage all PoC infrastructure changes through Terraform. On any failure, including a permissions failure, stop and report it; do not bypass Terraform or work around the failure.
+Use a disposable diagnostic origin in `every-media-proxy-poc` with the same deployment as the proxy. Manage all PoC infrastructure changes through Terraform. On any failure, including a permissions failure, stop and report it; do not bypass Terraform or work around the failure.
 
 | Experiment | Evidence required |
 | --- | --- |
+| Startup and transport | Verify TCP startup with an h2c-only container. Confirm HTTP/1.1 and HTTP/2 clients both reach the origin over HTTP/2 on cache misses. |
 | Origin authorization | Observe the URL and headers delivered for full and prefix grants, including `x-client-request-url`. Verify how client-supplied or duplicate headers are handled and that signed evidence can be bound to the actual Delivery. |
 | Cache sharing and isolation | Different valid signatures can reuse the same Delivery. Expired, invalid, out-of-scope and unsigned requests cannot obtain it. Verify client cache headers independently of edge freshness. |
 | CORS | Check preflights and exposed headers. Alternate allowed and disallowed origins against the same cached URL and verify each receives the correct headers on misses and hits. |
@@ -238,7 +242,7 @@ Before implementing the proxy, use a disposable diagnostic origin in `every-medi
 | Streaming and revalidation | Exercise files larger than 32 MiB, full and partial responses, seeks, CDN-generated range fills, conditional requests, `304` and expiration during transfers. Verify lengths, validators and authorization context on origin requests. |
 | Privacy | Inspect which URL components reach load balancer, CDN and Cloud Run logs, including on cache hits. |
 
-These are unverified behaviors, not guarantees. If the topology cannot support independent origin validation, revisit the design rather than accepting unverifiable requests. Cloud Run is a candidate reference deployment, not a requirement for running the container.
+Verify each behavior independently. If the deployment cannot support independent origin validation, revisit the design rather than accepting unverifiable requests.
 
 ### Release criteria
 

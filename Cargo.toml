@@ -5,9 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client"] }
+tokio = { version = "1", features = ["io-util"] }
 
 [build-dependencies]
 cc = "1"
