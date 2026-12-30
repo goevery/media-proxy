@@ -57,9 +57,11 @@ Follow the [native Cloud CDN signing protocol](https://docs.cloud.google.com/cdn
 
 `Expires` is a Unix timestamp in seconds and must be in the future. `KeyName` selects one of up to three active keys. Append `&Signature=…` using Cloud CDN's encoding. The unpadded encoding rule for object names and filenames does **not** redefine the signing protocol. Every trusted signer can authorize every configured Bucket Alias.
 
-Validate the public hostname, named key, signature, expiration and scope against the actual request before reading GCS or honoring conditional headers. Reject unsigned, expired, invalid or unverifiable media requests with `403`. Do not trust a forwarded URL merely because a header exists. The exact forwarding behavior, including CDN-generated requests, is a PoC requirement.
+Validate the public hostname, named key, signature, expiration and scope against the actual request before reading GCS or honoring conditional headers. Reject unsigned, expired, invalid or unverifiable media requests with `403`. Treat `x-client-request-url` as untrusted: both Cloud CDN and the recipient can supply it. Accept a single independently valid Signed URL only when its hostname and path match the actual Delivery and its signature covers that Delivery. Reject duplicate headers and conflicting credentials.
 
-A Signed URL is reusable by anyone holding it. Revoking application access does not revoke it. Expiration prevents new requests, including retries and range requests; it does not interrupt an already authorized transfer.
+Anyone holding a Signed URL can reuse it until it expires. Revoking application access does not revoke the link. The Signing Application must set expiration to cover the expected download or playback duration, including time before the recipient starts. After expiration, retries, seeks and other new requests require a new Signed URL.
+
+Check expiration at the start of each request the proxy receives, including each CDN-generated range fill. Do not stop an authorized origin response solely because the link expires. A single recipient download can require multiple origin requests, so completion after expiration is not guaranteed.
 
 ### Signing test vectors
 
@@ -219,12 +221,14 @@ Emit one [Google Cloud structured log](https://docs.cloud.google.com/logging/doc
 
 The proxy sends `Cache-Control: private, no-store` to recipients. Cloud CDN's [signed-request caching](https://docs.cloud.google.com/cdn/docs/using-signed-urls) is separate from browser caching and Signed URL expiration. A five-minute grant can populate an entry reusable by another authorized request after the first grant expires. Changing encoding profiles does not change the URL; cached output may survive a rollout until refresh or operator invalidation.
 
+Send `Vary: Origin` on every media response, even when the request has no `Origin` header. The load balancer owns CORS grants. Without `Vary`, the PoC showed that Cloud CDN could reuse the first website’s grant for another website. With `Vary`, each tested origin and the absent-header case had separate cache entries.
+
 The following are **infrastructure recommendations**, not proxy features:
 
 - Use a dedicated media hostname isolated from application authentication cookies. Restrict direct origin access; do not rely on ingress restrictions alone for authorization.
-- Start with one-hour signed response freshness and negative caching disabled. Manage key rotation and cache invalidation outside the proxy.
-- Leave CORS disabled by default. When needed, configure explicit allowed origins, preflights, methods and exposed response headers at the load balancer, including the result dimensions. Do not enable credentialed CORS. Verify behavior on cache hits.
-- Disable or exclude infrastructure access logs that expose bearer credentials. Application log redaction alone is insufficient.
+- Start with one-hour signed response freshness and negative caching disabled. In the PoC with 30-second freshness, a signed `404` did not hide a subsequent upload: the same Signed URL returned `200` 1.48 seconds after the `404`. This does not guarantee immediate visibility when replacing a cached success. Manage key rotation and cache invalidation outside the proxy.
+- Leave CORS disabled by default. When enabled, restrict browser reads to an explicit origin allowlist at the load balancer. Never allow `*` or credentialed CORS. Configure preflights, methods and exposed response headers there, including the result dimensions. Verify behavior on cache hits.
+- Keep load balancer request logging disabled. Exclude the proxy’s [automatic Cloud Run request logs](https://docs.cloud.google.com/run/docs/logging) from sinks that would retain or export them, including `_Default`. In the PoC, these logs contained media paths even on rejected requests. Keep sanitized application logs. Application log redaction alone cannot protect private identifiers or credentials in infrastructure logs.
 
 ## Verification
 
@@ -237,10 +241,19 @@ Use a disposable diagnostic origin in `every-media-proxy-poc` with the same depl
 | Startup and transport | Verify TCP startup with an h2c-only container. Confirm HTTP/1.1 and HTTP/2 clients both reach the origin over HTTP/2 on cache misses. |
 | Origin authorization | Observe the URL and headers delivered for full and prefix grants, including `x-client-request-url`. Verify how client-supplied or duplicate headers are handled and that signed evidence can be bound to the actual Delivery. |
 | Cache sharing and isolation | Different valid signatures can reuse the same Delivery. Expired, invalid, out-of-scope and unsigned requests cannot obtain it. Verify client cache headers independently of edge freshness. |
-| CORS | Check preflights and exposed headers. Alternate allowed and disallowed origins against the same cached URL and verify each receives the correct headers on misses and hits. |
+| CORS | Check preflights and exposed headers. Alternate two allowed origins, a disallowed origin and requests without `Origin` against the same Signed URL. Only allowed origins may receive a matching CORS grant, on both misses and hits. |
 | Negative caching | Request a missing object with a valid Signed URL, upload it, then retry immediately. Verify that the first `404` does not hide the new object. |
-| Streaming and revalidation | Exercise files larger than 32 MiB, full and partial responses, seeks, CDN-generated range fills, conditional requests, `304` and expiration during transfers. Verify lengths, validators and authorization context on origin requests. |
+| Streaming and revalidation | Exercise files larger than 32 MiB, full and partial responses, seeks, CDN-generated range fills, conditional requests and `304`. Verify lengths, validators and authorization context on origin requests. |
+| Expiration during transfers | Verify that expired retries and new range requests return `403`. Observe full and partial downloads across expiration and compare a paused range download with a grant that remains valid. |
 | Privacy | Inspect which URL components reach load balancer, CDN and Cloud Run logs, including on cache hits. |
+
+The PoC verified independent validation for both grant types, including CDN-generated fills and revalidations. On a warm Delivery, two valid signatures shared a response. Unsigned, expired, invalid and out-of-scope requests each returned `403` between confirmed hits. A valid matching Signed URL in a client-supplied header authorized only the matching Delivery; the header did not establish provenance.
+
+With backend request logging disabled, there were no load balancer or CDN request logs to inspect. Cloud Run’s automatic logs included media paths but no signing query parameters in the observed requests. This does not establish redaction if edge logging is enabled.
+
+In the PoC, 18 identical 4 KiB range requests across six TLS connections triggered four [Cloud CDN range fills](https://docs.cloud.google.com/cdn/docs/caching#requests-initiated-by-cloud-cdn) of about 2 MiB each. Every client response included `Age`. Measure origin traffic directly when sizing Raw capacity; neither `Age` nor a previous fill guarantees reuse of the requested bytes.
+
+In the PoC, a cold full download completed across expiration, but an active range download stopped after about 5 MiB. Cloud Run recorded five successful CDN fills and no origin request after expiration. With a three-minute grant and a slightly longer pause, the range download completed. These observations do not establish why the first stream stopped.
 
 Verify each behavior independently. If the deployment cannot support independent origin validation, revisit the design rather than accepting unverifiable requests.
 

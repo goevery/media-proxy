@@ -28,4 +28,4 @@ How a **Representation** is offered to the recipient: inline or as a download. T
 A concrete form of a **Raw** file, either unchanged or transformed. A 320-pixel-wide JPEG and a 320-pixel-wide WebP of the same **Raw** image are different **Representations**.
 
 **Signed URL**:
-A reusable link that lets its holder start requests for one or more **Deliveries** until the link expires. Expiration does not interrupt an authorized transfer, and revoking access to the **Signing Application** does not revoke an existing **Signed URL**.
+A reusable link that authorizes its holder to request one or more **Deliveries** until it expires, even if the holder loses access to the **Signing Application**. A transfer that starts before expiration may still be interrupted when the link expires.

@@ -68,6 +68,10 @@ Your app will issue a Cloud CDN Signed URL. Anyone with the link can use it unti
 it expires. Sign an exact URL to share one result, or a URL prefix to grant
 access to all matching paths.
 
+Set the expiration to cover the expected download or playback time. A transfer
+can stall or stop if the link expires while Cloud CDN is fetching more data.
+After expiration, retries and seeks require a new Signed URL.
+
 Here, `photos` is a Bucket Alias and `cGhvdG8uanBn` encodes the object name
 `photo.jpg`. The examples omit the signature query string.
 
