@@ -3,7 +3,7 @@
 use crate::vips;
 
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_OUTPUT_DIMENSION: u32 = 8_192;
+pub(crate) const MAX_OUTPUT_DIMENSION: u32 = 8_192;
 const PROCESSING_LIMITS: vips::Limits = vips::Limits {
     max_input_dimension: 16_384,
     max_input_pixels: 50_000_000,

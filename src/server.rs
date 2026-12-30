@@ -1,3 +1,4 @@
+use crate::delivery::{DeliveryRequest, ParseError};
 use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use hyper::{Method, Request, Response, StatusCode, server::conn::http2, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -16,19 +17,27 @@ fn handle<B>(request: Request<B>) -> Response<String> {
         .header(CACHE_CONTROL, "private, no-store")
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff");
 
-    let (status, body) = match (request.method(), request.uri().path()) {
-        (&Method::GET, path) if is_delivery_path(path) => (
-            StatusCode::NOT_IMPLEMENTED,
-            r#"{"error":"not_implemented"}"#,
-        ),
-        (&Method::GET, _) => (StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#),
-        _ => {
-            response = response.header(ALLOW, "GET");
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                r#"{"error":"method_not_allowed"}"#,
-            )
+    let (status, body) = if request.method() == Method::GET {
+        match DeliveryRequest::parse(request.uri().path()) {
+            Ok(_) => (
+                StatusCode::NOT_IMPLEMENTED,
+                r#"{"error":"not_implemented"}"#,
+            ),
+            Err(ParseError::NotDelivery) => (StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#),
+            Err(ParseError::InvalidPath) => {
+                (StatusCode::BAD_REQUEST, r#"{"error":"invalid_path"}"#)
+            }
+            Err(ParseError::Unacceptable) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                r#"{"error":"unacceptable_delivery"}"#,
+            ),
         }
+    } else {
+        response = response.header(ALLOW, "GET");
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            r#"{"error":"method_not_allowed"}"#,
+        )
     };
 
     response
@@ -40,15 +49,6 @@ fn handle<B>(request: Request<B>) -> Response<String> {
             body.to_owned()
         })
         .expect("response headers are static and valid")
-}
-
-// Match route shapes only. This does not validate or authorize a Delivery.
-fn is_delivery_path(path: &str) -> bool {
-    let parts: Vec<_> = path.splitn(6, '/').collect();
-    matches!(
-        parts.as_slice(),
-        ["", _, _, "raw"] | ["", _, _, "raw" | "image", _] if !parts[1..].contains(&"")
-    )
 }
 
 #[cfg(test)]
@@ -72,23 +72,49 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_incomplete_paths_are_not_delivery_routes() {
+    fn unknown_paths_are_not_delivery_routes() {
         for path in [
             "/",
             "/info",
             "/livez",
             "/readyz",
             "/photos/cGhvdG8uanBn/other",
+            "/photos/cGhvdG8uanBn/original",
+        ] {
+            let response = handle(Request::get(path).body(()).unwrap());
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(response.body(), r#"{"error":"not_found"}"#);
+        }
+    }
+
+    #[test]
+    fn malformed_delivery_paths_are_bad_requests() {
+        for path in [
             "//cGhvdG8uanBn/raw",
             "/photos//raw",
             "/photos/cGhvdG8uanBn/raw/",
             "/photos/cGhvdG8uanBn/image",
             "/photos/cGhvdG8uanBn/image/",
             "/photos/cGhvdG8uanBn/image/format=jpeg/extra",
+            "/photos/cGhvdG8uanBn/image/format=jpg?Signature=secret",
+            "/photos/cGhvdG8uanBn/image/width=320?format=webp",
+            "/photos/cGhvdG8uanBn/raw/filename=Li4",
         ] {
             let response = handle(Request::get(path).body(()).unwrap());
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
-            assert_eq!(response.body(), r#"{"error":"not_found"}"#);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.body(), r#"{"error":"invalid_path"}"#);
+        }
+    }
+
+    #[test]
+    fn unacceptable_deliveries_return_a_generic_error() {
+        for path in [
+            "/photos/cGhvdG8uanBn/image/width=8193,format=jpeg",
+            "/photos/cGhvdG8uanBn/image/format=webp,filename=cGhvdG8uanBn",
+        ] {
+            let response = handle(Request::get(path).body(()).unwrap());
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(response.body(), r#"{"error":"unacceptable_delivery"}"#);
         }
     }
 
