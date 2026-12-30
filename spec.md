@@ -57,7 +57,9 @@ Follow the [native Cloud CDN signing protocol](https://docs.cloud.google.com/cdn
 
 `Expires` is a Unix timestamp in seconds and must be in the future. `KeyName` selects one of up to three active keys. Append `&Signature=…` using Cloud CDN's encoding. The unpadded encoding rule for object names and filenames does **not** redefine the signing protocol. Every trusted signer can authorize every configured Bucket Alias.
 
-Validate the public hostname, named key, signature, expiration and scope against the actual request before reading GCS or honoring conditional headers. Reject unsigned, expired, invalid or unverifiable media requests with `403`. Treat `x-client-request-url` as untrusted: both Cloud CDN and the recipient can supply it. Accept a single independently valid Signed URL only when its hostname and path match the actual Delivery and its signature covers that Delivery. Reject duplicate headers and conflicting credentials.
+Reject unsupported methods with `405` first. For every `GET`, verify the public hostname, named key, signature, expiration and scope against the original request before parsing the Delivery path, resolving a Bucket Alias, reading GCS or honoring conditional headers. Return `403` for missing, expired, invalid or unverifiable grants even if the path is malformed, unknown or unacceptable. Only authorized requests can receive path-specific `400`, `404` or `422` responses.
+
+Treat `x-client-request-url` as untrusted: both Cloud CDN and the recipient can supply it. Accept a single independently valid Signed URL only when its hostname and path match the actual Delivery and its signature covers that Delivery. Reject duplicate headers and conflicting credentials.
 
 Anyone holding a Signed URL can reuse it until it expires. Revoking application access does not revoke the link. The Signing Application must set expiration to cover the expected download or playback duration, including time before the recipient starts. After expiration, retries, seeks and other new requests require a new Signed URL.
 
@@ -203,7 +205,7 @@ For errors detected before sending headers, return a small JSON body with a stab
 | --- | --- |
 | `400` | Malformed or noncanonical Delivery URL |
 | `403` | Missing, expired or invalid authorization |
-| `404` | Unknown Bucket Alias or missing object |
+| `404` | Unknown route, unknown Bucket Alias or missing object |
 | `405` | Unsupported method |
 | `416` | Unsatisfiable byte range |
 | `422` | Unsupported or unacceptable Delivery, including ineligible inline media or an invalid or over-limit transformation |
@@ -259,7 +261,7 @@ Verify each behavior independently. If the deployment cannot support independent
 
 ### Release criteria
 
-- Publish runnable Signing Application examples and interoperability vectors. Test canonical paths, distinct object names, full and prefix scope, expired and tampered URLs, and denial before storage access.
+- Publish runnable Signing Application examples and interoperability vectors. Test canonical paths, distinct object names, full and prefix scope, expired and tampered URLs, and denial before Delivery parsing or storage access.
 - Exercise the HTTP contract for Raw and transformed Deliveries, including presentation, ranges, validators, generation changes, streaming interruptions, backpressure, deadlines, queue saturation and log privacy.
 - Test the distributable container against every input/output pair for the supported phase. Missing codecs fail verification rather than skipping tests. Include malformed, animated, multi-image and over-limit inputs.
 - Assert format, dimensions, orientation, transparency, metadata removal and relevant headers. Compare decoded images against references with appropriate visual tolerances, not byte equality across codec upgrades. Benchmark quality, size, latency, memory and burst behavior before finalizing production defaults.

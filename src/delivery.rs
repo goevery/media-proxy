@@ -1,4 +1,4 @@
-//! Canonical Delivery paths. A parsed path is not proof of authorization.
+//! Canonical Delivery path parsing and validation.
 
 use crate::image::MAX_OUTPUT_DIMENSION;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

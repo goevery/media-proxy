@@ -5,43 +5,45 @@ your bucket public or sending files through your app. The proxy targets Cloud Ru
 behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
-> **In development.** The server validates media paths but doesn’t yet verify
-> Signed URLs, read from storage, or serve files.
+> **In development.** The server validates media paths and verifies Cloud CDN
+> Signed URLs. It doesn’t yet read from storage or serve files.
 
 ## Run locally
 
 Install Rust with edition 2024 support, a C compiler, `pkg-config`, and libvips
 8.19+ with development headers and JPEG, WebP, and ICC support. No Google Cloud
-credentials are needed.
+credentials are needed. Use this public test key **only for local testing**:
 
 ```sh
-cargo run --locked
+PUBLIC_HOST=media.example.com SIGNING_KEYS='test:AAECAwQFBgcICQoLDA0ODw==' cargo run --locked
 ```
 
 The origin accepts only cleartext HTTP/2 (`h2c`). Test it directly with an
 HTTP/2-enabled curl in another terminal:
 
 ```sh
-curl -i --http2-prior-knowledge http://127.0.0.1:8787/photos/cGhvdG8uanBn/raw
+curl -i --http2-prior-knowledge -H 'Host: media.example.com' \
+  'http://127.0.0.1:8787/photos/cGhvdG8uanBn/raw?Expires=4102444800&KeyName=test&Signature=0jUVQcKp5Rk83yjexsB3xZaaubM='
 ```
 
-Expect `HTTP/2 501` and `{"error":"not_implemented"}`. Recipients connect to
-the load balancer over HTTPS and don’t need to use `h2c`.
+Expect `HTTP/2 501` and `{"error":"not_implemented"}`. Remove the query string
+and expect `403` instead. The signature covers the public **HTTPS** URL, not
+the local address. Recipients connect to the load balancer over HTTPS.
 
 ## Configuration
 
-The server reads one environment variable at startup. Restart it to apply changes.
+The server validates these environment variables before listening. Restart it to
+apply changes.
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `PUBLIC_HOST` | Required | Lowercase public DNS hostname, e.g. `media.example.com`. No scheme, port, path or trailing dot. |
+| `SIGNING_KEYS` | Required | One to three comma-separated `name:key` pairs without spaces. Use the same keys as Cloud CDN. |
 | `LISTEN_ADDR` | `127.0.0.1:8787` | IP address and port to listen on. Use brackets for IPv6, e.g. `[::1]:9000`. |
 
-Leave `LISTEN_ADDR` unset to use the default. An empty value, a hostname, or an
-invalid address prevents startup. To listen on a different local port:
-
-```sh
-LISTEN_ADDR=127.0.0.1:9000 cargo run --locked
-```
+Use unique, case-sensitive key names matching `[A-Za-z0-9_-]{1,63}`. Each key
+is 16 random bytes encoded as padded Base64URL. Supply `SIGNING_KEYS` as a
+secret. Every configured key can authorize every Bucket Alias.
 
 On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
 (e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
@@ -49,26 +51,28 @@ opens its socket only after initialization and has no health endpoints.
 
 ## HTTP API
 
-| Endpoint | Purpose | Current response |
+| Endpoint | Purpose | Current authorized response |
 | --- | --- | --- |
 | `GET /{alias}/{object}/raw` | File exactly as stored | `501 Not Implemented` |
 | `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `501 Not Implemented` |
 | `GET /{alias}/{object}/image/{options}` | Resized or converted image | `501 Not Implemented` |
 
-A valid path returns `501` with `{"error":"not_implemented"}`. The server checks
-path syntax, not whether the bucket or object exists. It ignores the query
-string until Signed URL verification is implemented.
+The server verifies the Signed URL before parsing any `GET` path. Without a
+valid signature, even malformed or unknown paths return `403`. An authorized
+request with a valid path returns `501` with `{"error":"not_implemented"}`
+without checking whether the bucket or object exists.
 
 | Request | Status | JSON `error` |
 | --- | --- | --- |
 | Malformed media path or options | `400` | `invalid_path` |
+| Missing, expired, invalid or out-of-scope Signed URL | `403` | `forbidden` |
 | Unknown `GET` route | `404` | `not_found` |
 | Method other than `GET` | `405` | `method_not_allowed` |
 | Dimension over the limit or filename extension incompatible with the output format | `422` | `unacceptable_delivery` |
 
 `405` includes `Allow: GET`. `HEAD` responses have no body.
 
-All responses include `Cache-Control: private, no-store` and
+All responses include `Cache-Control: private, no-store`, `Vary: Origin` and
 `X-Content-Type-Options: nosniff`. Nonempty bodies use `application/json`.
 
 ### Media paths
@@ -98,12 +102,43 @@ Custom filenames must not contain path separators or control characters. For
 images, any extension must match the output format (`.jpg` and `.jpeg` both
 match `format=jpeg`).
 
-### Signed URLs (planned)
+### Signed URLs
 
-Your app will issue a Cloud CDN Signed URL. Reserve the query string for
-Cloud CDN authentication. Sign the full URL to share one result, or use a URL
-prefix to grant access to all matching paths. To share only the WebP preview,
-sign the URL for the last example above, not the `/image/` prefix.
+Your app issues a Cloud CDN Signed URL. Reserve the query string for the
+fields below, in this order and case. `Expires` is a future Unix timestamp in
+seconds. Sign the exact bytes shown, without a newline, using HMAC-SHA1 with
+the decoded key. Append `&Signature=` and the padded Base64URL result.
+
+- **One Delivery:** sign `https://{host}{path}?Expires={seconds}&KeyName={name}`.
+- **URL prefix:** sign `URLPrefix={prefix}&Expires={seconds}&KeyName={name}`
+  and use it as the query on a matching URL. Encode the public HTTPS origin
+  and optional path prefix as padded Base64URL. Matching is textual: end a
+  subtree prefix with `/`. An `/image/` prefix grants every transformation
+  of that file, not just one preview.
+
+This Python 3 example uses the local test key and prints one URL of each kind:
+
+```python
+import base64, hmac, time
+
+key = base64.urlsafe_b64decode("AAECAwQFBgcICQoLDA0ODw==")
+fields = f"Expires={int(time.time()) + 300}&KeyName=test"
+prefix = "https://media.example.com/photos/cGhvdG8uanBn/image/"
+url = prefix + "width=320,format=webp"
+
+def encode(data):
+    return base64.urlsafe_b64encode(data).decode("ascii")
+
+def sign(text):
+    return text + "&Signature=" + encode(hmac.digest(key, text.encode(), "sha1"))
+
+print(sign(url + "?" + fields))
+print(url + "?" + sign("URLPrefix=" + encode(prefix.encode()) + "&" + fields))
+```
+
+Cloud CDN can forward the original Signed URL in `x-client-request-url` after
+removing the query. The proxy verifies that URL against the actual hostname
+and path. Duplicate headers or conflicting credentials return `403`.
 
 Anyone with the link can use it until it expires. Set the expiration to cover
 the expected download or playback time. A transfer can stop if the link expires
