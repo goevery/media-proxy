@@ -1,4 +1,5 @@
 mod config;
+pub mod image;
 mod server;
 pub mod vips;
 

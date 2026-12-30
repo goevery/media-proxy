@@ -1,4 +1,4 @@
-use super::{Error, Webp};
+use super::{Error, Limits, Webp};
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
@@ -18,6 +18,8 @@ unsafe extern "C" {
         length: usize,
         max_width: u32,
         max_height: u32,
+        max_input_dimension: u32,
+        max_input_pixels: u64,
         output: *mut MediaOutput,
     ) -> c_int;
 }
@@ -59,12 +61,12 @@ pub(super) fn jpeg_to_webp(
     input: &[u8],
     max_width: u32,
     max_height: u32,
-    output_limit: usize,
+    limits: Limits,
 ) -> Result<Webp, Error> {
     init()?;
     let mut sink = Sink {
         bytes: Vec::new(),
-        limit: output_limit,
+        limit: limits.max_output_bytes,
         exceeded: false,
     };
     let mut output = MediaOutput {
@@ -81,6 +83,8 @@ pub(super) fn jpeg_to_webp(
             input.len(),
             max_width,
             max_height,
+            limits.max_input_dimension,
+            limits.max_input_pixels,
             &mut output,
         )
     };

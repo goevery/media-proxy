@@ -29,7 +29,9 @@ static gint64 write_output(VipsTargetCustom *target, const void *data,
 }
 
 int media_jpeg_to_webp(const uint8_t *input, size_t length,
-                       uint32_t max_width, uint32_t max_height, MediaOutput *output) {
+                       uint32_t max_width, uint32_t max_height,
+                       uint32_t max_input_dimension, uint64_t max_input_pixels,
+                       MediaOutput *output) {
     VipsImage *header = NULL;
     VipsImage *image = NULL;
     VipsTargetCustom *target = NULL;
@@ -39,9 +41,10 @@ int media_jpeg_to_webp(const uint8_t *input, size_t length,
     if (vips_jpegload_buffer((void *)input, length, &header,
                              "fail_on", VIPS_FAIL_ON_WARNING, NULL))
         goto done;
-    int width = vips_image_get_width(header);
-    int height = vips_image_get_height(header);
-    if (width > 16384 || height > 16384 || (int64_t)width * height > 50000000) {
+    uint32_t width = vips_image_get_width(header);
+    uint32_t height = vips_image_get_height(header);
+    if (width > max_input_dimension || height > max_input_dimension ||
+        (uint64_t)width * height > max_input_pixels) {
         status = MEDIA_LIMIT_EXCEEDED;
         goto done;
     }
