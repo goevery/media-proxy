@@ -1,5 +1,6 @@
 mod config;
 mod server;
+pub mod vips;
 
 use std::{convert::Infallible, error::Error};
 
@@ -9,9 +10,14 @@ use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let config = Config::from_env()?;
+    vips::init()?;
+    serve(config)
+}
+
+#[tokio::main]
+async fn serve(config: Config) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(config.listen_addr).await?;
     println!(
         r#"{{"severity":"INFO","message":"HTTP stub listening on {}"}}"#,

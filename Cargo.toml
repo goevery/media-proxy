@@ -8,3 +8,7 @@ publish = false
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
