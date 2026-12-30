@@ -158,6 +158,15 @@ Phase 2 requires revisiting decoder isolation. SVG needs at least one requested 
 
 There is no separate output megapixel limit. An 8,000 × 6,000 input can be converted at full resolution; a 12,000 × 4,000 input needs resizing to fit the output dimensions. Both must also meet the byte limits. Reject over-limit results before committing a success response; do not silently resize further or lower quality.
 
+### libvips execution
+
+Local benchmarks showed that shrink-on-load and buffer ownership mattered more than binding choice. Use system libvips through a narrow C wrapper behind a safe Rust API.
+
+- Initialize once before starting workers. Disable the operation cache so cached operations cannot outlive borrowed inputs.
+- Check input dimensions and pixel count before resizing. Borrow the compressed input through lazy evaluation, keep decoded pixels native, and shrink on load when the decoder supports it.
+- Encode into a bounded target that rejects writes beyond the output limit. Hand the completed buffers to HTTP without another full-buffer copy.
+- Measure peak memory and thread counts under deployment limits. WebP can buffer the full output internally, and AVIF decoders can spawn threads independently of libvips concurrency.
+
 ## Runtime and operations
 
 Ship one self-hostable Rust container. Use Tokio and Hyper for asynchronous streaming. In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
