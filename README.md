@@ -5,15 +5,14 @@ your bucket public or sending files through your app. The proxy targets Cloud Ru
 behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
-> **In development.** The server verifies Cloud CDN Signed URLs, validates media
-> paths and resolves Bucket Aliases. The storage client is initialized at startup,
-> but HTTP requests don’t yet read from storage or serve files.
+> **In development.** Signed Raw requests stream full or partial files from Google
+> Cloud Storage. Image Transformations are planned.
 
 ## Run locally
 
 Install Rust 1.93+, a C compiler, `pkg-config`, and libvips 8.19+ with development
-headers and JPEG, WebP, and ICC support. Use this public test key **only for local
-testing**:
+headers and JPEG, WebP, and ICC support. Use this public test key **only for
+local testing**. Never use it with a bucket containing private files.
 
 ```sh
 PUBLIC_HOST=media.example.com \
@@ -23,11 +22,12 @@ cargo run --locked
 ```
 
 The origin accepts only cleartext HTTP/2 (`h2c`). Test it directly with an
-HTTP/2-enabled curl in another terminal:
+HTTP/2-enabled curl in another terminal. This example uses the image endpoint
+so it tests authorization without contacting storage:
 
 ```sh
 curl -i --http2-prior-knowledge -H 'Host: media.example.com' \
-  'http://127.0.0.1:8787/photos/cGhvdG8uanBn/raw?Expires=4102444800&KeyName=test&Signature=0jUVQcKp5Rk83yjexsB3xZaaubM='
+  'http://127.0.0.1:8787/photos/cGhvdG8uanBn/image/width:320,format:webp?Expires=4102444800&KeyName=test&Signature=XF864-GcJAMExUA_5Z3I89BBO_w='
 ```
 
 Expect `HTTP/2 501` and `{"error":"not_implemented"}`. Remove the query string
@@ -56,10 +56,10 @@ Only configured aliases work in URLs. Never repurpose an alias for unrelated
 content: existing Signed URLs still refer to it.
 
 The storage client uses Google Cloud Application Default Credentials (ADC).
-The stub runs without local credentials. If `GOOGLE_APPLICATION_CREDENTIALS`
-is set, it must point to a readable, valid ADC file. Startup doesn’t fetch a
-token or check bucket permissions. For media reads, the Cloud Run service
-account will need `storage.objects.get` on the configured objects.
+For local Raw reads, run `gcloud auth application-default login` or set
+`GOOGLE_APPLICATION_CREDENTIALS` to a valid ADC file. On Cloud Run, use the
+attached service account. The runtime identity needs `storage.objects.get` on
+the configured objects. Startup doesn’t fetch a token or check bucket permissions.
 
 On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
 (e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
@@ -69,33 +69,58 @@ opens its socket only after initialization and has no health endpoints.
 
 | Endpoint | Purpose | Current authorized response |
 | --- | --- | --- |
-| `GET /{alias}/{object}/raw` | File exactly as stored | `501 Not Implemented` |
-| `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `501 Not Implemented` |
+| `GET /{alias}/{object}/raw` | File exactly as stored | `200`, `206` or `304` |
+| `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `200`, `206` or `304` |
 | `GET /{alias}/{object}/image/{options}` | Resized or converted image | `501 Not Implemented` |
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
-valid signature, even malformed or unknown paths return `403`. An authorized
-request with a valid path and a configured Bucket Alias normally returns `501`
-with `{"error":"not_implemented"}`. The server doesn’t check whether the bucket
-or object exists.
+valid signature, even malformed or unknown paths return `403`.
+
+Raw `200` and `206` responses include `Accept-Ranges: bytes`, `Content-Length`,
+`Last-Modified` and a strong `ETag`. Objects with non-identity `Content-Encoding`
+are rejected. A compressed archive stored without that encoding remains eligible.
+
+- A matching `If-None-Match` returns `304` without a body, even with a range.
+  Without `If-None-Match`, `If-Modified-Since` returns `304` if unchanged.
+- A single `Range` such as `bytes=10-99`, `bytes=10-` or `bytes=-100` returns
+  `206` with `Content-Range` if satisfiable, otherwise `416` with
+  `Content-Range: bytes */{size}`. Malformed or multiple ranges are ignored.
+- With `If-Range`, the strong ETag or modification date must match exactly.
+  Otherwise the server ignores the range and returns the complete file.
+
+The first 4 KiB determine the media type, not the filename or storage metadata.
+Recognized JPEG, PNG, WebP, AVIF, GIF, MP4, WebM, MOV, MP3, M4A, AAC, Ogg, WAV,
+FLAC and PDF files default to inline display. Other files are attachments;
+unrecognized content uses `application/octet-stream`. Force a download with
+`disposition:attachment`. Explicit `disposition:inline` requires an eligible type.
+Type detection does not validate or sanitize files.
 
 Each instance admits up to 64 concurrent Raw requests across all Bucket Aliases.
 If all slots are occupied, additional Raw requests receive `503` with
 `Retry-After: 2` instead of waiting. Image Transformations don’t use these slots.
 
+If the HTTP/2 peer blocks a Raw write for 30 seconds, the origin resets that
+stream and frees its slot. Each partial write restarts the timer. Waiting for GCS
+has a separate 30-second read inactivity limit. Neither limits total download time.
+
 | Request | Status | JSON `error` |
 | --- | --- | --- |
 | Malformed media path or options | `400` | `invalid_path` |
 | Missing, expired, invalid or out-of-scope Signed URL | `403` | `forbidden` |
-| Unknown `GET` route or Bucket Alias | `404` | `not_found` |
+| Unknown `GET` route, Bucket Alias or missing object | `404` | `not_found` |
 | Method other than `GET` | `405` | `method_not_allowed` |
-| Dimension over the limit or filename extension incompatible with the output format | `422` | `unacceptable_delivery` |
+| Unsatisfiable single byte range | `416` | `range_not_satisfiable` |
+| Unsupported encoding, ineligible inline media, excessive dimension or incompatible output extension | `422` | `unacceptable_delivery` |
+| Image Transformation not yet implemented | `501` | `not_implemented` |
+| Storage or credential failure | `502` | `storage_failure` |
 | Raw capacity exhausted | `503` | `overloaded` |
+| Storage timeout | `504` | `timeout` |
 
 `405` includes `Allow: GET`. `HEAD` responses have no body.
 
 All responses include `Cache-Control: private, no-store`, `Vary: Origin` and
-`X-Content-Type-Options: nosniff`. Nonempty bodies use `application/json`.
+`X-Content-Type-Options: nosniff`. Errors before streaming use `application/json`.
+If a read fails after headers are sent, the stream terminates without an error body.
 
 ### Media paths
 

@@ -1,9 +1,8 @@
 //! Image Transformation delivery and processing limits.
 
 use crate::delivery::{ImageFormat, ImageTransformation, MAX_OUTPUT_DIMENSION};
-use crate::server::{AuthorizedDelivery, NOT_IMPLEMENTED};
+use crate::server::{AuthorizedDelivery, DeliveryResult, HttpError};
 use crate::{gcs, vips};
-use hyper::StatusCode;
 
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const PROCESSING_LIMITS: vips::Limits = vips::Limits {
@@ -19,13 +18,10 @@ enum TransformError {
     Processing(vips::Error),
 }
 
-pub(crate) fn serve(
-    delivery: AuthorizedDelivery<'_>,
-    _storage: &gcs::Client,
-) -> (StatusCode, &'static str) {
-    debug_assert!(!delivery.is_raw());
+pub(crate) fn serve(delivery: AuthorizedDelivery<'_>, _storage: &gcs::Client) -> DeliveryResult {
+    debug_assert!(!delivery.request().is_raw());
 
-    NOT_IMPLEMENTED
+    Err(HttpError::NotImplemented)
 }
 
 #[cfg_attr(

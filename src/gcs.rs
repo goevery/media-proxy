@@ -1,5 +1,6 @@
 //! Authenticated, streaming object reads over the Cloud Storage XML API.
 
+use crate::byte_range::ByteRange;
 use crate::server::AuthorizedDelivery;
 use google_cloud_auth::credentials::{CacheableResource, Credentials};
 use hyper::body::Bytes;
@@ -27,21 +28,6 @@ pub(crate) struct Client {
     endpoint: String,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Raw range handling is not wired yet")
-)]
-#[derive(Clone, Copy)]
-pub(crate) enum ByteRange {
-    Closed { first: u64, last: u64 },
-    From(u64),
-    Suffix(u64),
-}
-
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "HTTP handlers do not consume object metadata yet")
-)]
 pub(crate) struct ObjectRead {
     pub(crate) generation: NonZeroU64,
     pub(crate) last_modified: SystemTime,
@@ -83,10 +69,6 @@ impl Client {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "HTTP handlers do not read storage yet")
-    )]
     pub(crate) async fn read(
         &self,
         delivery: &AuthorizedDelivery<'_>,
@@ -140,10 +122,6 @@ impl Client {
 
 impl ObjectRead {
     /// Only time a read while the consumer is asking for more bytes.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "HTTP handlers do not stream object bytes yet")
-    )]
     pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
         let chunk = timeout(READ_TIMEOUT, self.response.chunk())
             .await
@@ -214,26 +192,6 @@ impl ObjectRead {
             bytes,
             response,
         })
-    }
-}
-
-impl ByteRange {
-    fn header(self) -> String {
-        match self {
-            Self::Closed { first, last } => format!("bytes={first}-{last}"),
-            Self::From(first) => format!("bytes={first}-"),
-            Self::Suffix(count) => format!("bytes=-{count}"),
-        }
-    }
-
-    fn resolve(self, size: u64) -> Option<Range<u64>> {
-        let bytes = match self {
-            Self::Closed { first, last } => first..last.saturating_add(1).min(size),
-            Self::From(first) => first..size,
-            Self::Suffix(count) => size.saturating_sub(count)..size,
-        };
-
-        (!bytes.is_empty()).then_some(bytes)
     }
 }
 

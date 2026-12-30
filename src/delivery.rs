@@ -5,17 +5,13 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 /// Applies to both requested bounds and resulting image dimensions.
 pub(crate) const MAX_OUTPUT_DIMENSION: u32 = 8_192;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "media serving is not implemented yet")
-)]
 pub(crate) struct DeliveryRequest<'a> {
     pub(crate) alias: &'a str,
     pub(crate) object: String,
     /// `None` requests Raw delivery.
     pub(crate) transformation: Option<ImageTransformation>,
-    disposition: Option<Disposition>,
-    filename: Option<String>,
+    pub(crate) disposition: Option<Disposition>,
+    pub(crate) filename: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +30,7 @@ pub(crate) enum ImageFormat {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Disposition {
+pub(crate) enum Disposition {
     Inline,
     Attachment,
 }
@@ -134,6 +130,12 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+pub(crate) fn valid_filename(name: &str) -> bool {
+    !matches!(name.trim(), "" | "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+}
+
 fn decode_name(encoded: &str) -> Result<String, ParseError> {
     if encoded.is_empty() {
         return Err(ParseError::InvalidPath);
@@ -159,10 +161,7 @@ fn dimension(value: &str) -> Result<u32, ParseError> {
 }
 
 fn validate_filename(name: &str, image: Option<&ImageTransformation>) -> Result<(), ParseError> {
-    if matches!(name.trim(), "" | "." | "..")
-        || name.contains(['/', '\\'])
-        || name.contains(char::is_control)
-    {
+    if !valid_filename(name) {
         return Err(ParseError::InvalidPath);
     }
 

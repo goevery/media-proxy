@@ -1,7 +1,9 @@
+mod byte_range;
 mod config;
 mod delivery;
 mod gcs;
 mod image;
+mod presentation;
 mod raw;
 mod server;
 mod signed_url;
@@ -35,7 +37,7 @@ async fn serve(config: Config, storage: gcs::Client) -> Result<(), Box<dyn Error
     let listener = TcpListener::bind(config.listen_addr).await?;
 
     println!(
-        r#"{{"severity":"INFO","message":"h2c stub listening on {}"}}"#,
+        r#"{{"severity":"INFO","message":"h2c origin listening on {}"}}"#,
         listener.local_addr()?
     );
 

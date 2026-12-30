@@ -173,7 +173,7 @@ Local benchmarks showed that shrink-on-load and buffer ownership mattered more t
 
 ## Runtime and operations
 
-Ship one Rust container using Tokio and Hyper for asynchronous streaming. Configure Cloud Run for [end-to-end HTTP/2](https://docs.cloud.google.com/run/docs/configuring/http2). The container accepts only cleartext HTTP/2 (`h2c`), independently of the recipient’s HTTPS protocol. The PoC confirmed that this preserves `Content-Length` for streams larger than 32 MiB, which failed on Cloud Run’s HTTP/1 port.
+Ship one Rust container using Tokio, Hyper response bodies and `h2` for per-stream HTTP/2 flow control. Configure Cloud Run for [end-to-end HTTP/2](https://docs.cloud.google.com/run/docs/configuring/http2). The container accepts only cleartext HTTP/2 (`h2c`), independently of the recipient’s HTTPS protocol. The PoC confirmed that this preserves `Content-Length` for streams larger than 32 MiB, which failed on Cloud Run’s HTTP/1 port.
 
 In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
 
@@ -187,13 +187,15 @@ Configure the service through environment variables. `BUCKET_ALIASES` and `SIGNI
 | Active Image Transformations | 2 |
 | Waiting Image Transformations | 64 |
 | Maximum queue wait | 10 s |
-| Transformation deadline after admission, including GCS download, decoding and encoding | 30 s |
+| Image Transformation deadline from admission through response writing | 30 s |
 | libvips concurrency per image | 1 |
 | Raw GCS connection / initial response headers | 5 s / 15 s |
 | Raw GCS read inactivity / client write inactivity | 30 s / 30 s |
 | `Retry-After` on saturation | 2 s |
 
-Keep Raw and transformation capacity independent. Admit transformations before downloading inputs; queued requests hold no image buffers. Return `503` with `Retry-After: 2` when capacity and any waiting allowance are exhausted. Account for downstream backpressure when timing inactivity.
+Keep Raw and transformation capacity independent. Admit transformations before downloading inputs; queued requests hold no image buffers. Return `503` with `Retry-After: 2` when capacity and any waiting allowance are exhausted. For Raw delivery, time client write inactivity only while response bytes are ready but HTTP/2 flow control prevents sending them. Any progress on that stream restarts the timer. On expiry, reset only that stream, cancel its GCS read and release its permit. Do not count downstream backpressure toward GCS read inactivity.
+
+Start one absolute deadline at admission, after the queue wait. GCS download, decoding, encoding and writing the response share that deadline. Write progress does not reset it. If the deadline expires before sending headers, return `504`. Otherwise, terminate the unfinished response stream without appending an error body.
 
 Hold the transformation permit until native work has stopped and the encoded response buffer has been released. A slow write can retain a permit, not a blocking thread. A timeout or disconnect does not forcibly stop a running native operation. These limits bound concurrency, not total process memory.
 
@@ -211,7 +213,7 @@ For errors detected before sending headers, return a small JSON body with a stab
 | `422` | Unsupported or unacceptable Delivery, including ineligible inline media or an invalid or over-limit transformation |
 | `502` | Unexpected storage failure |
 | `503` | Capacity exhausted or queue wait expired |
-| `504` | Upstream or processing deadline exceeded |
+| `504` | Upstream or Image Transformation deadline exceeded before sending headers |
 
 ### Startup and logging
 
