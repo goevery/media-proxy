@@ -5,8 +5,8 @@ your bucket public or sending files through your app. The proxy targets Cloud Ru
 behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
-> **In development.** The server validates media paths and verifies Cloud CDN
-> Signed URLs. It doesn’t yet read from storage or serve files.
+> **In development.** The server verifies Cloud CDN Signed URLs, validates media
+> paths and resolves Bucket Aliases. It doesn’t yet read from storage or serve files.
 
 ## Run locally
 
@@ -15,7 +15,10 @@ Install Rust with edition 2024 support, a C compiler, `pkg-config`, and libvips
 credentials are needed. Use this public test key **only for local testing**:
 
 ```sh
-PUBLIC_HOST=media.example.com SIGNING_KEYS='test:AAECAwQFBgcICQoLDA0ODw==' cargo run --locked
+PUBLIC_HOST=media.example.com \
+SIGNING_KEYS='test:AAECAwQFBgcICQoLDA0ODw==' \
+BUCKET_ALIASES='photos:example-private-photos' \
+cargo run --locked
 ```
 
 The origin accepts only cleartext HTTP/2 (`h2c`). Test it directly with an
@@ -33,17 +36,23 @@ the local address. Recipients connect to the load balancer over HTTPS.
 ## Configuration
 
 The server validates these environment variables before listening. Restart it to
-apply changes.
+apply changes. For `SIGNING_KEYS` and `BUCKET_ALIASES`, separate `key:value`
+pairs with commas. Don’t repeat keys or add whitespace or a trailing comma.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PUBLIC_HOST` | Required | Lowercase public DNS hostname, e.g. `media.example.com`. No scheme, port, path or trailing dot. |
-| `SIGNING_KEYS` | Required | One to three comma-separated `name:key` pairs without spaces. Use the same keys as Cloud CDN. |
+| `SIGNING_KEYS` | Required | One to three `name:key` pairs. Use the same keys as Cloud CDN. |
+| `BUCKET_ALIASES` | Required | One or more `alias:bucket` pairs, e.g. `photos:private-photos,docs:private-docs`. |
 | `LISTEN_ADDR` | `127.0.0.1:8787` | IP address and port to listen on. Use brackets for IPv6, e.g. `[::1]:9000`. |
 
 Use unique, case-sensitive key names matching `[A-Za-z0-9_-]{1,63}`. Each key
 is 16 random bytes encoded as padded Base64URL. Supply `SIGNING_KEYS` as a
 secret. Every configured key can authorize every Bucket Alias.
+
+Map each alias once to a bare GCS bucket name, without `gs://` or a path.
+Only configured aliases work in URLs. Never repurpose an alias for unrelated
+content: existing Signed URLs still refer to it.
 
 On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
 (e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
@@ -59,14 +68,15 @@ opens its socket only after initialization and has no health endpoints.
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
 valid signature, even malformed or unknown paths return `403`. An authorized
-request with a valid path returns `501` with `{"error":"not_implemented"}`
-without checking whether the bucket or object exists.
+request with a valid path and a configured Bucket Alias returns `501` with
+`{"error":"not_implemented"}`. The server doesn’t check whether the bucket or
+object exists.
 
 | Request | Status | JSON `error` |
 | --- | --- | --- |
 | Malformed media path or options | `400` | `invalid_path` |
 | Missing, expired, invalid or out-of-scope Signed URL | `403` | `forbidden` |
-| Unknown `GET` route | `404` | `not_found` |
+| Unknown `GET` route or Bucket Alias | `404` | `not_found` |
 | Method other than `GET` | `405` | `method_not_allowed` |
 | Dimension over the limit or filename extension incompatible with the output format | `422` | `unacceptable_delivery` |
 
@@ -83,12 +93,13 @@ alias and `cGhvdG8uanBn` encodes `photo.jpg`.
 
 ```text
 /photos/cGhvdG8uanBn/raw
-/photos/cGhvdG8uanBn/raw/disposition=attachment
-/photos/cGhvdG8uanBn/image/width=320,format=webp
+/photos/cGhvdG8uanBn/raw/disposition:attachment
+/photos/cGhvdG8uanBn/image/width:320,format:webp
 ```
 
-List `key=value` options once each, in the order below, separated by commas.
-Omit unused options. Write dimensions in decimal without leading zeros.
+List `key:value` options once each, in the order below, separated by commas.
+Use literal `:` and `,` with no whitespace or trailing comma. Omit unused
+options. Write dimensions in decimal without leading zeros.
 
 | Option | Applies to | Values |
 | --- | --- | --- |
@@ -100,7 +111,7 @@ Omit unused options. Write dimensions in decimal without leading zeros.
 
 Custom filenames must not contain path separators or control characters. For
 images, any extension must match the output format (`.jpg` and `.jpeg` both
-match `format=jpeg`).
+match `format:jpeg`).
 
 ### Signed URLs
 
@@ -124,7 +135,7 @@ import base64, hmac, time
 key = base64.urlsafe_b64decode("AAECAwQFBgcICQoLDA0ODw==")
 fields = f"Expires={int(time.time()) + 300}&KeyName=test"
 prefix = "https://media.example.com/photos/cGhvdG8uanBn/image/"
-url = prefix + "width=320,format=webp"
+url = prefix + "width:320,format:webp"
 
 def encode(data):
     return base64.urlsafe_b64encode(data).decode("ascii")

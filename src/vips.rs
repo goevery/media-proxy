@@ -2,13 +2,12 @@
 
 mod ffi;
 
-pub(crate) use ffi::init;
-
-/// Limits enforced while reading the input header and writing the encoded result.
+/// Hard limits on the input, the fitted image and the encoded bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) max_input_dimension: u32,
     pub(crate) max_input_pixels: u64,
+    pub(crate) max_output_dimension: u32,
     pub(crate) max_output_bytes: usize,
 }
 
@@ -30,6 +29,8 @@ pub(crate) enum Error {
     LimitExceeded,
     Processing,
 }
+
+pub(crate) use ffi::init;
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,9 +57,11 @@ pub(crate) fn jpeg_to_webp(
     if !dimensions.contains(&max_width) || !dimensions.contains(&max_height) {
         return Err(Error::LimitExceeded);
     }
+
     if input.is_empty() {
         return Err(Error::InvalidImage);
     }
+
     ffi::jpeg_to_webp(input, max_width, max_height, limits)
 }
 
@@ -71,12 +74,14 @@ mod tests {
     const LIMITS: Limits = Limits {
         max_input_dimension: 96,
         max_input_pixels: 96 * 48,
+        max_output_dimension: 96,
         max_output_bytes: 4096,
     };
 
     #[test]
     fn fits_the_oriented_image_and_strips_metadata() {
         let image = jpeg_to_webp(JPEG, 12, 64, LIMITS).unwrap();
+
         assert_eq!((image.width, image.height), (12, 24));
         assert_eq!(&image.bytes[..4], b"RIFF");
         // A single lossy VP8 chunk, not an extended WebP with EXIF or ICC.
@@ -87,6 +92,7 @@ mod tests {
     fn respects_height_and_never_enlarges() {
         for (height, expected) in [(32, (16, 32)), (256, (48, 96))] {
             let image = jpeg_to_webp(JPEG, 256, height, LIMITS).unwrap();
+
             assert_eq!((image.width, image.height), expected);
         }
     }
@@ -94,6 +100,7 @@ mod tests {
     #[test]
     fn rejects_empty_truncated_and_non_jpeg_inputs() {
         let webp = jpeg_to_webp(JPEG, 24, 24, LIMITS).unwrap();
+
         for input in [&[][..], &JPEG[..128], &webp.bytes] {
             assert_eq!(
                 jpeg_to_webp(input, 24, 24, LIMITS).unwrap_err(),
@@ -132,6 +139,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_oversized_result_instead_of_resizing_again() {
+        let limits = Limits {
+            max_output_dimension: 24,
+            ..LIMITS
+        };
+        let image = jpeg_to_webp(JPEG, 12, 96, limits).unwrap();
+
+        assert_eq!((image.width, image.height), (12, 24));
+        assert_eq!(
+            jpeg_to_webp(JPEG, 13, 96, limits).unwrap_err(),
+            Error::LimitExceeded
+        );
+    }
+
+    #[test]
     fn accepts_the_exact_output_limit_and_discards_overflow() {
         let encode = |max_output_bytes| {
             jpeg_to_webp(
@@ -144,7 +166,9 @@ mod tests {
                 },
             )
         };
+
         let size = encode(LIMITS.max_output_bytes).unwrap().bytes.len();
+
         assert_eq!(encode(size).unwrap().bytes.len(), size);
         assert_eq!(encode(size - 1).unwrap_err(), Error::LimitExceeded);
     }

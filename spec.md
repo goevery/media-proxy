@@ -27,7 +27,7 @@ Media requests use `GET` on one configured public HTTPS hostname. Build the cano
 | --- | --- |
 | `alias` | Stable, configured Bucket Alias matching `[a-z][a-z0-9-]{0,62}` in full. It is not a physical bucket name supplied by the requester. |
 | `object` | Unpadded Base64URL of the entire UTF-8 GCS object name, in one segment. Preserve the exact name; never normalize it as a filesystem path. |
-| `options` | A single comma-separated list of `key=value` pairs in the order below. Omit absent options and their separators. |
+| `options` | A single comma-separated list of `key:value` pairs in the order below. Use literal colons and commas, with no whitespace or trailing comma. Omit absent options and their separators. |
 
 | Order | Option | Applies to | Meaning |
 | --- | --- | --- | --- |
@@ -43,9 +43,9 @@ Examples below show paths **without** the required authentication query. The fir
 
 ```text
 /photos/dXNlcnMvMTIzLmpwZw/raw
-/photos/dXNlcnMvMTIzLmpwZw/image/format=jpeg
-/photos/dXNlcnMvMTIzLmpwZw/image/width=320,height=240,format=webp
-/invoices/MjAyNi9xMS5wZGY/raw/disposition=attachment,filename=cmVwb3J0IDIwMjYucGRm
+/photos/dXNlcnMvMTIzLmpwZw/image/format:jpeg
+/photos/dXNlcnMvMTIzLmpwZw/image/width:320,height:240,format:webp
+/invoices/MjAyNi9xMS5wZGY/raw/disposition:attachment,filename:cmVwb3J0IDIwMjYucGRm
 ```
 
 ## Authorization
@@ -72,8 +72,8 @@ These are offline fixtures, not live credentials. Use the 16 bytes `000102030405
 Full URL:
 
 ```text
-https://media.example.com/photos/dXNlcnMvMTIzLmpwZw/image/width=320,format=webp?Expires=1700000000&KeyName=test
-qsfmB62ym-xndDXCH0YD3TJ5huQ=
+https://media.example.com/photos/dXNlcnMvMTIzLmpwZw/image/width:320,format:webp?Expires=1700000000&KeyName=test
+Ga8KrhnNoGG65sMdtCWEg6NJbOo=
 ```
 
 Prefix `https://media.example.com/photos/dXNlcnMvMTIzLmpwZw/image/`:
@@ -83,7 +83,7 @@ URLPrefix=aHR0cHM6Ly9tZWRpYS5leGFtcGxlLmNvbS9waG90b3MvZFhObGNuTXZNVEl6TG1wd1p3L2
 q6bGNqih-1fg91TMUel7eimmjlI=
 ```
 
-For the prefix case, append the signed query to a matching Delivery URL. Changing `width=320` to `width=640` must invalidate the full-URL signature but remain in scope for the prefix signature.
+For the prefix case, append the signed query to a matching Delivery URL. Changing `width:320` to `width:640` must invalidate the full-URL signature but remain in scope for the prefix signature.
 
 ## Storage and consistency
 
@@ -177,7 +177,7 @@ Ship one Rust container using Tokio and Hyper for asynchronous streaming. Config
 
 In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
 
-Configure the service through environment variables. Validate the public hostname, Bucket Alias mappings, named keys, encoding profiles and limits at startup. Fail startup on malformed configuration, duplicate aliases, invalid keys or inconsistent limits. Changes require restart or redeployment, not a management API or hot reload.
+Configure the service through environment variables. `BUCKET_ALIASES` and `SIGNING_KEYS` each require a nonempty list of comma-separated `key:value` pairs, without duplicate keys, whitespace or a trailing comma. Validate the public hostname, Bucket Alias mappings, named keys, encoding profiles and limits at startup. Fail startup on malformed configuration, invalid keys or inconsistent limits. Changes require restart or redeployment, not a management API or hot reload.
 
 ### Configurable per-instance defaults
 

@@ -1,27 +1,32 @@
 //! Canonical Delivery path parsing and validation.
 
-use crate::image::MAX_OUTPUT_DIMENSION;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the stub only validates paths"))]
+/// Applies to both requested bounds and resulting image dimensions.
+pub(crate) const MAX_OUTPUT_DIMENSION: u32 = 8_192;
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "media serving is not implemented yet")
+)]
 pub(crate) struct DeliveryRequest<'a> {
-    alias: &'a str,
+    pub(crate) alias: &'a str,
     object: String,
     /// `None` requests Raw delivery.
-    transformation: Option<ImageTransformation>,
+    pub(crate) transformation: Option<ImageTransformation>,
     disposition: Option<Disposition>,
     filename: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ImageTransformation {
-    width: Option<u32>,
-    height: Option<u32>,
-    format: ImageFormat,
+pub(crate) struct ImageTransformation {
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) format: ImageFormat,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ImageFormat {
+pub(crate) enum ImageFormat {
     Jpeg,
     Png,
     Webp,
@@ -52,10 +57,12 @@ impl<'a> DeliveryRequest<'a> {
         else {
             return Err(NotDelivery);
         };
+
         let options = parts.next();
         if parts.next().is_some() || !valid_alias(alias) {
             return Err(InvalidPath);
         }
+
         let object = decode_name(object)?;
 
         // Consume each allowed key once, in wire order. Anything left over is
@@ -64,18 +71,21 @@ impl<'a> DeliveryRequest<'a> {
         let mut take = |prefix: &str| {
             let value = pairs.peek()?.strip_prefix(prefix)?;
             pairs.next();
+
             Some(value)
         };
+
         let transformation = if kind == "image" {
-            let width = take("width=").map(dimension).transpose()?;
-            let height = take("height=").map(dimension).transpose()?;
-            let format = match take("format=") {
+            let width = take("width:").map(dimension).transpose()?;
+            let height = take("height:").map(dimension).transpose()?;
+            let format = match take("format:") {
                 Some("jpeg") => ImageFormat::Jpeg,
                 Some("png") => ImageFormat::Png,
                 Some("webp") => ImageFormat::Webp,
                 Some("avif") => ImageFormat::Avif,
                 _ => return Err(InvalidPath),
             };
+
             Some(ImageTransformation {
                 width,
                 height,
@@ -84,19 +94,24 @@ impl<'a> DeliveryRequest<'a> {
         } else {
             None
         };
-        let disposition = match take("disposition=") {
+
+        let disposition = match take("disposition:") {
             None => None,
             Some("inline") => Some(Disposition::Inline),
             Some("attachment") => Some(Disposition::Attachment),
             _ => return Err(InvalidPath),
         };
-        let filename = take("filename=").map(decode_name).transpose()?;
+
+        let filename = take("filename:").map(decode_name).transpose()?;
+
         if pairs.next().is_some() {
             return Err(InvalidPath);
         }
+
         if let Some(name) = &filename {
             validate_filename(name, transformation.as_ref())?;
         }
+
         Ok(Self {
             alias,
             object,
@@ -105,9 +120,13 @@ impl<'a> DeliveryRequest<'a> {
             filename,
         })
     }
+
+    pub(crate) fn is_raw(&self) -> bool {
+        self.transformation.is_none()
+    }
 }
 
-fn valid_alias(alias: &str) -> bool {
+pub(crate) fn valid_alias(alias: &str) -> bool {
     alias.len() <= 63
         && alias.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && alias
@@ -119,9 +138,11 @@ fn decode_name(encoded: &str) -> Result<String, ParseError> {
     if encoded.is_empty() {
         return Err(ParseError::InvalidPath);
     }
+
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| ParseError::InvalidPath)?;
+
     String::from_utf8(bytes).map_err(|_| ParseError::InvalidPath)
 }
 
@@ -129,6 +150,7 @@ fn dimension(value: &str) -> Result<u32, ParseError> {
     if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ParseError::InvalidPath);
     }
+
     value
         .parse()
         .ok()
@@ -143,6 +165,7 @@ fn validate_filename(name: &str, image: Option<&ImageTransformation>) -> Result<
     {
         return Err(ParseError::InvalidPath);
     }
+
     if let (Some(image), Some((_, extension))) = (image, name.rsplit_once('.')) {
         let matches = match image.format {
             ImageFormat::Jpeg => {
@@ -152,10 +175,12 @@ fn validate_filename(name: &str, image: Option<&ImageTransformation>) -> Result<
             ImageFormat::Webp => extension.eq_ignore_ascii_case("webp"),
             ImageFormat::Avif => extension.eq_ignore_ascii_case("avif"),
         };
+
         if !matches {
             return Err(ParseError::Unacceptable);
         }
     }
+
     Ok(())
 }
 
@@ -167,20 +192,22 @@ mod tests {
     #[test]
     fn raw_preserves_object_identity_and_omitted_options() {
         let raw = DeliveryRequest::parse("/photos/dXNlcnMvMTIzLmpwZw/raw").unwrap();
+
         assert_eq!(raw.alias, "photos");
         assert_eq!(raw.object, "users/123.jpg");
-        assert_eq!(raw.transformation, None);
+        assert!(raw.is_raw());
         assert_eq!(raw.disposition, None);
         assert_eq!(raw.filename, None);
 
         for name in [
             "a//b/../c",
-            "/a%2Fb?#,=",
+            "/a%2Fb?#,:=",
             "café.jpg",
             "cafe\u{301}.jpg",
             "📷/東京",
         ] {
             let path = format!("/a/{}/raw", URL_SAFE_NO_PAD.encode(name));
+
             assert_eq!(DeliveryRequest::parse(&path).unwrap().object, name);
         }
     }
@@ -188,13 +215,17 @@ mod tests {
     #[test]
     fn parses_raw_presentation_independently_of_the_object_name() {
         let raw = DeliveryRequest::parse(
-            "/invoices/MjAyNi9xMS5wZGY/raw/disposition=attachment,filename=cmVwb3J0IDIwMjYucGRm",
+            "/invoices/MjAyNi9xMS5wZGY/raw/disposition:attachment,filename:cmVwb3J0IDIwMjYucGRm",
         )
         .unwrap();
+
+        assert!(raw.is_raw());
         assert_eq!(raw.object, "2026/q1.pdf");
         assert_eq!(raw.disposition, Some(Disposition::Attachment));
         assert_eq!(raw.filename.as_deref(), Some("report 2026.pdf"));
-        let named = DeliveryRequest::parse("/a/YQ/raw/filename=Yg").unwrap();
+
+        let named = DeliveryRequest::parse("/a/YQ/raw/filename:Yg").unwrap();
+
         assert_eq!(named.filename.as_deref(), Some("b"));
         assert_eq!(named.disposition, None);
     }
@@ -202,16 +233,16 @@ mod tests {
     #[test]
     fn parses_all_formats_and_optional_bounds() {
         for (options, width, height, format) in [
-            ("format=jpeg", None, None, ImageFormat::Jpeg),
-            ("width=1,format=png", Some(1), None, ImageFormat::Png),
+            ("format:jpeg", None, None, ImageFormat::Jpeg),
+            ("width:1,format:png", Some(1), None, ImageFormat::Png),
             (
-                "height=8192,format=avif",
+                "height:8192,format:avif",
                 None,
                 Some(8192),
                 ImageFormat::Avif,
             ),
             (
-                "width=320,height=240,format=webp",
+                "width:320,height:240,format:webp",
                 Some(320),
                 Some(240),
                 ImageFormat::Webp,
@@ -219,6 +250,8 @@ mod tests {
         ] {
             let path = format!("/photos/dXNlcnMvMTIzLmpwZw/image/{options}");
             let request = DeliveryRequest::parse(&path).unwrap();
+
+            assert!(!request.is_raw());
             assert_eq!(
                 request.transformation,
                 Some(ImageTransformation {
@@ -234,10 +267,11 @@ mod tests {
     fn accepts_a_complete_international_filename_and_jpeg_extension() {
         let name = "東京 2026.JPG";
         let path = format!(
-            "/a/YQ/image/width=1,height=2,format=jpeg,disposition=inline,filename={}",
+            "/a/YQ/image/width:1,height:2,format:jpeg,disposition:inline,filename:{}",
             URL_SAFE_NO_PAD.encode(name)
         );
         let request = DeliveryRequest::parse(&path).unwrap();
+
         assert_eq!(request.disposition, Some(Disposition::Inline));
         assert_eq!(request.filename.as_deref(), Some(name));
     }
@@ -247,6 +281,7 @@ mod tests {
         for alias in ["a", "a-1", "z-", &"a".repeat(63)] {
             assert!(DeliveryRequest::parse(&format!("/{alias}/YQ/raw")).is_ok());
         }
+
         for alias in [
             "",
             "A",
@@ -271,7 +306,7 @@ mod tests {
         for token in ["", "YQ=", "YQ==", "Y", "YR", "_w", "YQ%3D", "YQ+Z", "Y Q"] {
             for path in [
                 format!("/a/{token}/raw"),
-                format!("/a/YQ/raw/filename={token}"),
+                format!("/a/YQ/raw/filename:{token}"),
             ] {
                 assert_eq!(DeliveryRequest::parse(&path).err(), Some(InvalidPath));
             }
@@ -282,32 +317,40 @@ mod tests {
     fn rejects_ambiguous_unknown_or_inapplicable_options() {
         for suffix in [
             "raw/",
-            "raw/format=jpeg",
-            "raw/width=1",
-            "raw/height=1",
-            "raw/disposition=auto",
-            "raw/disposition=Inline",
-            "raw/filename=YQ,disposition=inline",
-            "raw/disposition=inline,disposition=inline",
-            "raw/filename=YQ,filename=Yg",
+            "raw/format:jpeg",
+            "raw/width:1",
+            "raw/height:1",
+            "raw/disposition:auto",
+            "raw/disposition:Inline",
+            "raw/filename:YQ,disposition:inline",
+            "raw/disposition:inline,disposition:inline",
+            "raw/filename:YQ,filename:Yg",
+            "raw/disposition=attachment",
+            "raw/filename=YQ",
             "image",
             "image/",
-            "image/width=1",
-            "image/format=jpg",
-            "image/format=JPEG",
-            "image/format=gif",
-            "image/Format=jpeg",
-            "image/format%3Djpeg",
-            "image/format=jpeg/",
-            "image/format=jpeg,",
-            "image/,format=jpeg",
-            "image/width=1,,format=jpeg",
-            "image/format=jpeg,quality=80",
-            "image/width=1,width=2,format=jpeg",
-            "image/height=1,width=2,format=png",
-            "image/format=png,height=1",
-            "image/format=png,format=jpeg",
-            "image/format=png,disposition=",
+            "image/width:1",
+            "image/format:jpg",
+            "image/format:JPEG",
+            "image/format:gif",
+            "image/Format:jpeg",
+            "image/format%3Ajpeg",
+            "image/format=jpeg",
+            "image/width=1,format:jpeg",
+            "image/height=2,format:jpeg",
+            "image/width:1,format=jpeg",
+            "image/format::jpeg",
+            "image/width:1, format:jpeg",
+            "image/format:jpeg/",
+            "image/format:jpeg,",
+            "image/,format:jpeg",
+            "image/width:1,,format:jpeg",
+            "image/format:jpeg,quality:80",
+            "image/width:1,width:2,format:jpeg",
+            "image/height:1,width:2,format:png",
+            "image/format:png,height:1",
+            "image/format:png,format:jpeg",
+            "image/format:png,disposition:",
         ] {
             assert_eq!(
                 DeliveryRequest::parse(&format!("/a/YQ/{suffix}")).err(),
@@ -321,11 +364,14 @@ mod tests {
     fn distinguishes_malformed_dimensions_from_excessive_bounds() {
         for key in ["width", "height"] {
             for n in ["", "0", "01", "+1", "-1", " 1", "1.0", "1e3", "１"] {
-                let path = format!("/a/YQ/image/{key}={n},format=jpeg");
+                let path = format!("/a/YQ/image/{key}:{n},format:jpeg");
+
                 assert_eq!(DeliveryRequest::parse(&path).err(), Some(InvalidPath));
             }
+
             for n in ["8193", "4294967296", "9999999999999999999999999"] {
-                let path = format!("/a/YQ/image/{key}={n},format=jpeg");
+                let path = format!("/a/YQ/image/{key}:{n},format:jpeg");
+
                 assert_eq!(DeliveryRequest::parse(&path).err(), Some(Unacceptable));
             }
         }
@@ -343,10 +389,13 @@ mod tests {
             "a\r\nX-Test: b",
             "a\u{7f}",
         ] {
-            let path = format!("/a/YQ/raw/filename={}", URL_SAFE_NO_PAD.encode(name));
+            let path = format!("/a/YQ/raw/filename:{}", URL_SAFE_NO_PAD.encode(name));
+
             assert_eq!(DeliveryRequest::parse(&path).err(), Some(InvalidPath));
         }
-        let path = "/a/YQ/image/format=webp,filename=cGhvdG8uanBn";
+
+        let path = "/a/YQ/image/format:webp,filename:cGhvdG8uanBn";
+
         assert_eq!(DeliveryRequest::parse(path).err(), Some(Unacceptable));
     }
 }

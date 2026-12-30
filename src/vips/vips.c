@@ -3,6 +3,9 @@
 #include <errno.h>
 #include <vips/vips.h>
 
+static gint64 write_output(VipsTargetCustom *target, const void *data,
+                           gint64 length, MediaOutput *output);
+
 int media_init(void) {
     if (VIPS_INIT("media-proxy") || !vips_icc_present() ||
         !vips_type_find("VipsOperation", "jpegload_buffer") ||
@@ -12,26 +15,18 @@ int media_init(void) {
     // Cached operations must not outlive the borrowed input buffer.
     vips_cache_set_max(0);
     vips_concurrency_set(1);
+
     // thumbnail_buffer selects its own loader for shrink-on-load.
     vips_operation_block_set("VipsForeignLoad", TRUE);
     vips_operation_block_set("VipsForeignLoadJpeg", FALSE);
-    return MEDIA_OK;
-}
 
-static gint64 write_output(VipsTargetCustom *target, const void *data,
-                           gint64 length, MediaOutput *output) {
-    (void)target;
-    if (length < 0 || !output->write(output->context, data, (size_t)length)) {
-        errno = EFBIG;
-        return -1;
-    }
-    return length;
+    return MEDIA_OK;
 }
 
 int media_jpeg_to_webp(const uint8_t *input, size_t length,
                        uint32_t max_width, uint32_t max_height,
                        uint32_t max_input_dimension, uint64_t max_input_pixels,
-                       MediaOutput *output) {
+                       uint32_t max_output_dimension, MediaOutput *output) {
     VipsImage *header = NULL;
     VipsImage *image = NULL;
     VipsTargetCustom *target = NULL;
@@ -41,6 +36,7 @@ int media_jpeg_to_webp(const uint8_t *input, size_t length,
     if (vips_jpegload_buffer((void *)input, length, &header,
                              "fail_on", VIPS_FAIL_ON_WARNING, NULL))
         goto done;
+
     uint32_t width = vips_image_get_width(header);
     uint32_t height = vips_image_get_height(header);
     if (width > max_input_dimension || height > max_input_dimension ||
@@ -48,6 +44,7 @@ int media_jpeg_to_webp(const uint8_t *input, size_t length,
         status = MEDIA_LIMIT_EXCEEDED;
         goto done;
     }
+
     VIPS_UNREF(header);
 
     // Use the compressed input, not the header image, so libjpeg can pre-shrink.
@@ -56,9 +53,11 @@ int media_jpeg_to_webp(const uint8_t *input, size_t length,
                               "height", (int)max_height, "size", VIPS_SIZE_DOWN,
                               "output_profile", "srgb", "fail_on", VIPS_FAIL_ON_WARNING, NULL))
         goto done;
+
     output->width = vips_image_get_width(image);
     output->height = vips_image_get_height(image);
-    if (output->width > max_width || output->height > max_height) {
+    if (output->width > max_width || output->height > max_height ||
+        output->width > max_output_dimension || output->height > max_output_dimension) {
         status = MEDIA_LIMIT_EXCEEDED;
         goto done;
     }
@@ -67,17 +66,34 @@ int media_jpeg_to_webp(const uint8_t *input, size_t length,
     target = vips_target_custom_new();
     if (!target)
         goto done;
+
     g_signal_connect(target, "write", G_CALLBACK(write_output), output);
     if (!vips_webpsave_target(image, VIPS_TARGET(target), "Q", 79, "effort", 4,
                               "keep", VIPS_FOREIGN_KEEP_NONE, NULL))
         status = MEDIA_OK;
+
     g_signal_handlers_disconnect_by_data(target, output);
 
 done:
     VIPS_UNREF(target);
     VIPS_UNREF(image);
     VIPS_UNREF(header);
+
     if (status != MEDIA_OK)
         vips_error_clear();
+
     return status;
+}
+
+static gint64 write_output(VipsTargetCustom *target, const void *data,
+                           gint64 length, MediaOutput *output) {
+    (void)target;
+
+    if (length < 0 || !output->write(output->context, data, (size_t)length)) {
+        errno = EFBIG;
+
+        return -1;
+    }
+
+    return length;
 }
