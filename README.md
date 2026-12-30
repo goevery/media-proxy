@@ -6,13 +6,14 @@ behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
 > **In development.** The server verifies Cloud CDN Signed URLs, validates media
-> paths and resolves Bucket Aliases. It doesn’t yet read from storage or serve files.
+> paths and resolves Bucket Aliases. The storage client is initialized at startup,
+> but HTTP requests don’t yet read from storage or serve files.
 
 ## Run locally
 
-Install Rust with edition 2024 support, a C compiler, `pkg-config`, and libvips
-8.19+ with development headers and JPEG, WebP, and ICC support. No Google Cloud
-credentials are needed. Use this public test key **only for local testing**:
+Install Rust 1.93+, a C compiler, `pkg-config`, and libvips 8.19+ with development
+headers and JPEG, WebP, and ICC support. Use this public test key **only for local
+testing**:
 
 ```sh
 PUBLIC_HOST=media.example.com \
@@ -54,6 +55,12 @@ Map each alias once to a bare GCS bucket name, without `gs://` or a path.
 Only configured aliases work in URLs. Never repurpose an alias for unrelated
 content: existing Signed URLs still refer to it.
 
+The storage client uses Google Cloud Application Default Credentials (ADC).
+The stub runs without local credentials. If `GOOGLE_APPLICATION_CREDENTIALS`
+is set, it must point to a readable, valid ADC file. Startup doesn’t fetch a
+token or check bucket permissions. For media reads, the Cloud Run service
+account will need `storage.objects.get` on the configured objects.
+
 On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
 (e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
 opens its socket only after initialization and has no health endpoints.
@@ -68,9 +75,13 @@ opens its socket only after initialization and has no health endpoints.
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
 valid signature, even malformed or unknown paths return `403`. An authorized
-request with a valid path and a configured Bucket Alias returns `501` with
-`{"error":"not_implemented"}`. The server doesn’t check whether the bucket or
-object exists.
+request with a valid path and a configured Bucket Alias normally returns `501`
+with `{"error":"not_implemented"}`. The server doesn’t check whether the bucket
+or object exists.
+
+Each instance admits up to 64 concurrent Raw requests across all Bucket Aliases.
+If all slots are occupied, additional Raw requests receive `503` with
+`Retry-After: 2` instead of waiting. Image Transformations don’t use these slots.
 
 | Request | Status | JSON `error` |
 | --- | --- | --- |
@@ -79,6 +90,7 @@ object exists.
 | Unknown `GET` route or Bucket Alias | `404` | `not_found` |
 | Method other than `GET` | `405` | `method_not_allowed` |
 | Dimension over the limit or filename extension incompatible with the output format | `422` | `unacceptable_delivery` |
+| Raw capacity exhausted | `503` | `overloaded` |
 
 `405` includes `Allow: GET`. `HEAD` responses have no body.
 

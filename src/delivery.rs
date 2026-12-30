@@ -11,7 +11,7 @@ pub(crate) const MAX_OUTPUT_DIMENSION: u32 = 8_192;
 )]
 pub(crate) struct DeliveryRequest<'a> {
     pub(crate) alias: &'a str,
-    object: String,
+    pub(crate) object: String,
     /// `None` requests Raw delivery.
     pub(crate) transformation: Option<ImageTransformation>,
     disposition: Option<Disposition>,

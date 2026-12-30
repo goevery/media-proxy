@@ -2,7 +2,7 @@
 
 use crate::delivery::{ImageFormat, ImageTransformation, MAX_OUTPUT_DIMENSION};
 use crate::server::{AuthorizedDelivery, NOT_IMPLEMENTED};
-use crate::vips;
+use crate::{gcs, vips};
 use hyper::StatusCode;
 
 const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -19,7 +19,10 @@ enum TransformError {
     Processing(vips::Error),
 }
 
-pub(crate) fn serve(delivery: AuthorizedDelivery<'_>, _bucket: &str) -> (StatusCode, &'static str) {
+pub(crate) fn serve(
+    delivery: AuthorizedDelivery<'_>,
+    _storage: &gcs::Client,
+) -> (StatusCode, &'static str) {
     debug_assert!(!delivery.is_raw());
 
     NOT_IMPLEMENTED

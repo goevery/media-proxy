@@ -1,7 +1,9 @@
 use crate::delivery::{DeliveryRequest, ParseError};
 use crate::signed_url::Verifier;
-use crate::{image, raw};
-use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, VARY, X_CONTENT_TYPE_OPTIONS};
+use crate::{gcs, image, raw};
+use hyper::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, VARY, X_CONTENT_TYPE_OPTIONS,
+};
 use hyper::{Method, Request, Response, StatusCode, server::conn::http2, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::{collections::HashMap, convert::Infallible, time::SystemTime};
@@ -17,20 +19,39 @@ pub(crate) const NOT_IMPLEMENTED: (StatusCode, &str) = (
 pub(crate) struct Server {
     verifier: Verifier,
     buckets: HashMap<String, String>,
+    storage: gcs::Client,
+    raw: raw::Handler,
 }
 
 /// Only the HTTP layer can construct this after verifying and parsing the same request.
-pub(crate) struct AuthorizedDelivery<'a>(DeliveryRequest<'a>);
+pub(crate) struct AuthorizedDelivery<'a> {
+    request: DeliveryRequest<'a>,
+    bucket: &'a str,
+}
 
 impl AuthorizedDelivery<'_> {
     pub(crate) fn is_raw(&self) -> bool {
-        self.0.is_raw()
+        self.request.is_raw()
+    }
+
+    pub(crate) fn object(&self) -> (&str, &str) {
+        (self.bucket, &self.request.object)
     }
 }
 
 impl Server {
-    pub(crate) fn new(verifier: Verifier, buckets: HashMap<String, String>) -> Self {
-        Self { verifier, buckets }
+    pub(crate) fn new(
+        verifier: Verifier,
+        buckets: HashMap<String, String>,
+        storage: gcs::Client,
+        raw: raw::Handler,
+    ) -> Self {
+        Self {
+            verifier,
+            buckets,
+            storage,
+            raw,
+        }
     }
 
     pub(crate) async fn serve_connection(
@@ -63,6 +84,10 @@ impl Server {
                 r#"{"error":"method_not_allowed"}"#,
             )
         };
+
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response = response.header(RETRY_AFTER, "2");
+        }
 
         let body = if request.method() == Method::HEAD {
             String::new()
@@ -104,12 +129,15 @@ impl Server {
             return NOT_FOUND;
         };
 
-        let delivery = AuthorizedDelivery(parsed);
+        let delivery = AuthorizedDelivery {
+            request: parsed,
+            bucket,
+        };
 
         if delivery.is_raw() {
-            raw::serve(delivery, bucket)
+            self.raw.serve(delivery, &self.storage)
         } else {
-            image::serve(delivery, bucket)
+            image::serve(delivery, &self.storage)
         }
     }
 }
@@ -138,7 +166,21 @@ mod tests {
         ]
         .into();
 
-        Server::new(verifier, buckets)
+        Server::new(
+            verifier,
+            buckets,
+            gcs::Client::for_test("http://127.0.0.1:0"),
+            raw::Handler::new(1),
+        )
+    }
+
+    impl<'a> AuthorizedDelivery<'a> {
+        pub(crate) fn for_test(bucket: &'a str, path: &'a str) -> Self {
+            Self {
+                request: DeliveryRequest::parse(path).unwrap(),
+                bucket,
+            }
+        }
     }
 
     fn before_expiry() -> SystemTime {
@@ -168,6 +210,40 @@ mod tests {
             assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
             assert_eq!(response.body(), r#"{"error":"not_implemented"}"#);
         }
+    }
+
+    #[test]
+    fn raw_saturation_only_affects_authorized_raw_requests_to_configured_buckets() {
+        let server = server();
+        let get = |url: &str| {
+            let request = Request::get(url).body(()).unwrap();
+            server.handle(request, before_expiry())
+        };
+        let signed = format!("{RAW}?{QUERY}");
+        let occupied = server.raw.occupy_slot();
+
+        let response = get(&signed);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[RETRY_AFTER], "2");
+        assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+        assert_eq!(response.body(), r#"{"error":"overloaded"}"#);
+
+        for (path, expected) in [
+            ("/docs/YQ/raw", StatusCode::SERVICE_UNAVAILABLE),
+            ("/photos/YQ/image/format:webp", StatusCode::NOT_IMPLEMENTED),
+            ("/unknown/YQ/raw", StatusCode::NOT_FOUND),
+            ("/photos//raw", StatusCode::BAD_REQUEST),
+        ] {
+            let response = get(&format!("http://media.example.com{path}?{PREFIX}"));
+            assert_eq!(response.status(), expected);
+        }
+
+        assert_eq!(get(RAW).status(), StatusCode::FORBIDDEN);
+        drop(occupied);
+
+        let response = get(&signed);
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(!response.headers().contains_key(RETRY_AFTER));
     }
 
     #[test]

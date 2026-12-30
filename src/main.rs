@@ -1,5 +1,6 @@
 mod config;
 mod delivery;
+mod gcs;
 mod image;
 mod raw;
 mod server;
@@ -7,20 +8,30 @@ mod signed_url;
 mod vips;
 
 use config::Config;
+use google_cloud_auth::credentials::Builder as CredentialsBuilder;
 use server::Server;
 use std::{error::Error, sync::Arc, time::SystemTime};
 use tokio::net::TcpListener;
+
+const MAX_RAW_STREAMS: usize = 64;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let config = Config::from_env()?;
     vips::init()?;
 
-    serve(config)
+    // ADC discovery may read local files. Complete it before starting Tokio.
+    let credentials = CredentialsBuilder::default()
+        .build()
+        .map_err(|_| "failed to initialize Google Cloud credentials")?;
+    let storage = gcs::Client::new(credentials)?;
+
+    serve(config, storage)
 }
 
 #[tokio::main]
-async fn serve(config: Config) -> Result<(), Box<dyn Error>> {
-    let server = Arc::new(Server::new(config.verifier, config.buckets));
+async fn serve(config: Config, storage: gcs::Client) -> Result<(), Box<dyn Error>> {
+    let raw = raw::Handler::new(MAX_RAW_STREAMS);
+    let server = Arc::new(Server::new(config.verifier, config.buckets, storage, raw));
     let listener = TcpListener::bind(config.listen_addr).await?;
 
     println!(
