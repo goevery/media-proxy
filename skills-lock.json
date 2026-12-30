@@ -49,6 +49,13 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "terraform-provider-docs": {
+      "commit": "09076d47c893748d42c1a17563a5fb07446f08be",
+      "computedHash": "ee844eacd69dd669a36ee7dd741f84b3f2f9ad45c3105e3b682d4ba4e78d463f",
+      "skillPath": "skills/terraform-provider-docs/SKILL.md",
+      "source": "juanmarin-co/skills",
+      "sourceType": "github"
+    },
     "to-spec": {
       "commit": "558baad362af1352fb24c7998d758ba15ed8d581",
       "computedHash": "eb934b5eda9523c7853a2741544bd4721ee1bea471f5a04f8397827f67bdbdda",
