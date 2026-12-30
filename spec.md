@@ -1,0 +1,243 @@
+# GoEvery Media Proxy
+
+The proxy lets a Signing Application share private media without making a bucket public, exposing storage credentials or routing every byte through the application. A **Delivery** either streams a **Raw** file unchanged or applies an **Image Transformation** on demand.
+
+The only supported storage and CDN are Google Cloud Storage (GCS) and Google Cloud CDN. This specification defines the [two delivery phases](#image-transformations). The [infrastructure proof of concept](#infrastructure-proof-of-concept) must verify the reference deployment before product implementation.
+
+See the [glossary](GLOSSARY.md) and the decisions on [native authorization](docs/adr/0001-native-cloud-cdn-authorization.md), [origin validation](docs/adr/0002-independent-origin-signature-validation.md) and [path-based Delivery options](docs/adr/0003-path-based-delivery-options.md).
+
+## Responsibilities
+
+- **Signing Application:** selects a Delivery or a scope of Deliveries, decides who receives access and for how long, and issues a Signed URL.
+- **Cloud CDN:** validates signed requests at the edge and can reuse a cached Representation across authorized requests. A cache hit need not reach the proxy.
+- **Media proxy:** independently authorizes every media request it receives, resolves the Bucket Alias, reads private storage and enforces the Delivery contract. It is stateless and has no persistent media cache or database.
+- **Operator:** provisions keys, bucket access and the public hostname. The operator controls CDN and load balancer policies separately from proxy configuration.
+
+## Delivery URLs
+
+Media requests use `GET` on one configured public HTTPS hostname. Build the canonical path **before** signing. The query string is reserved for Cloud CDN authentication.
+
+```text
+/{alias}/{object}/raw
+/{alias}/{object}/raw/{options}
+/{alias}/{object}/image/{options}
+```
+
+| Component | Rule |
+| --- | --- |
+| `alias` | Stable, configured Bucket Alias matching `[a-z][a-z0-9-]{0,62}` in full. It is not a physical bucket name supplied by the requester. |
+| `object` | Unpadded Base64URL of the entire UTF-8 GCS object name, in one segment. Preserve the exact name; never normalize it as a filesystem path. |
+| `options` | A single comma-separated list of `key=value` pairs in the order below. Omit absent options and their separators. |
+
+| Order | Option | Applies to | Meaning |
+| --- | --- | --- | --- |
+| 1 | `width` | Image | Optional positive integer upper bound in pixels. |
+| 2 | `height` | Image | Optional positive integer upper bound in pixels. |
+| 3 | `format` | Image | Required: `jpeg`, `png`, `webp` or `avif`. |
+| 4 | `disposition` | Both | Optional: `inline` or `attachment`. Omission lets the proxy choose. |
+| 5 | `filename` | Both | Unpadded Base64URL of a complete UTF-8 filename, not just a stem. |
+
+Use lowercase option names and enumerated values, and write dimensions in decimal without leading zeros. Reject noncanonical paths rather than redirecting: no duplicate, unknown, reordered or redundant options, alternate format tokens such as `jpg`, or empty option segments. An explicit Disposition is a requirement, not an alternative spelling of the automatic choice. No application query parameters, format negotiation or per-URL quality settings.
+
+Examples below show paths **without** the required authentication query. The first three refer to `users/123.jpg`; the last offers `2026/q1.pdf` as `report 2026.pdf`.
+
+```text
+/photos/dXNlcnMvMTIzLmpwZw/raw
+/photos/dXNlcnMvMTIzLmpwZw/image/format=jpeg
+/photos/dXNlcnMvMTIzLmpwZw/image/width=320,height=240,format=webp
+/invoices/MjAyNi9xMS5wZGY/raw/disposition=attachment,filename=cmVwb3J0IDIwMjYucGRm
+```
+
+## Authorization
+
+Follow the [native Cloud CDN signing protocol](https://docs.cloud.google.com/cdn/docs/using-signed-urls), including parameter order, case and encoding. There are two ways to grant access:
+
+- **Full URL:** sign the complete public URL through `?Expires=…&KeyName=…`. This grants one exact Delivery, including its presentation options.
+- **URL prefix:** sign only `URLPrefix=…&Expires=…&KeyName=…`. `URLPrefix` is the Base64URL encoding of the public scheme, hostname and optional path prefix. Match the decoded prefix textually against the requested URL, not the decoded GCS object name. End prefixes at a `/` boundary when granting a subtree. A prefix ending in `/photos/dXNlcnMvMTIzLmpwZw/image/` allows every supported transformation of that file, not just thumbnails. It excludes `/raw` but does not prevent full-resolution conversion.
+
+`Expires` is a Unix timestamp in seconds and must be in the future. `KeyName` selects one of up to three active keys. Append `&Signature=…` using Cloud CDN's encoding. The unpadded encoding rule for object names and filenames does **not** redefine the signing protocol. Every trusted signer can authorize every configured Bucket Alias.
+
+Validate the public hostname, named key, signature, expiration and scope against the actual request before reading GCS or honoring conditional headers. Reject unsigned, expired, invalid or unverifiable media requests with `403`. Do not trust a forwarded URL merely because a header exists. The exact forwarding behavior, including CDN-generated requests, is a PoC requirement.
+
+A Signed URL is reusable by anyone holding it. Revoking application access does not revoke it. Expiration prevents new requests, including retries and range requests; it does not interrupt an already authorized transfer.
+
+### Signing test vectors
+
+These are offline fixtures, not live credentials. Use the 16 bytes `000102030405060708090a0b0c0d0e0f` (hex), key name `test` and Unix expiration `1700000000`. For each case, compute HMAC-SHA1 over the first line exactly, without a newline, and Base64URL-encode the result as shown on the second line. Use a clock before expiration for positive validation tests.
+
+Full URL:
+
+```text
+https://media.example.com/photos/dXNlcnMvMTIzLmpwZw/image/width=320,format=webp?Expires=1700000000&KeyName=test
+qsfmB62ym-xndDXCH0YD3TJ5huQ=
+```
+
+Prefix `https://media.example.com/photos/dXNlcnMvMTIzLmpwZw/image/`:
+
+```text
+URLPrefix=aHR0cHM6Ly9tZWRpYS5leGFtcGxlLmNvbS9waG90b3MvZFhObGNuTXZNVEl6TG1wd1p3L2ltYWdlLw==&Expires=1700000000&KeyName=test
+q6bGNqih-1fg91TMUel7eimmjlI=
+```
+
+For the prefix case, append the signed query to a matching Delivery URL. Changing `width=320` to `width=640` must invalidate the full-URL signature but remain in scope for the prefix signature.
+
+## Storage and consistency
+
+- Authenticate to GCS with Application Default Credentials. Grant the runtime identity read access to known objects (`storage.objects.get`); serving media does not require listing or writing objects.
+- Identify a Raw file by Bucket Alias and object name. Never repurpose an alias for unrelated content: existing grants would still address that alias. Prefer immutable object names when recipients must see a specific version.
+- Normally issue one GCS media read, without a preliminary metadata lookup. Reuse the first response's generation if further reads are necessary, for example to identify a file during a mid-file range request. Use [generation preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions) or a generation-qualified read; never combine versions. Do not persist or require a public generation across requests.
+- Treat bytes and metadata as untrusted. Reject non-identity `Content-Encoding` to avoid [GCS decompressive transcoding](https://docs.cloud.google.com/storage/docs/transcoding) changing the bytes or ignoring ranges. A compressed archive stored as an ordinary file without that encoding remains eligible for Raw delivery.
+
+## Presentation
+
+For Raw delivery, identify content with `infer` using at most the first 4 KiB. Inspect the existing stream when possible. If the requested range lacks the necessary bytes, a separate prefix read must use the same generation and must not add bytes to the requested range. Do not trust the extension, GCS `Content-Type` or stored `Content-Disposition`. Identification is not validation or sanitization. Set `Content-Type` from the identified type or the output encoder, and send `X-Content-Type-Options: nosniff`.
+
+The following media are eligible for inline display by default:
+
+| Category | Formats |
+| --- | --- |
+| Images | JPEG, PNG, WebP, AVIF, GIF |
+| Video | MP4, WebM, MOV |
+| Audio | MP3, M4A, AAC, Ogg, WAV, FLAC |
+| Documents | PDF |
+
+- **Omitted Disposition:** offer eligible media inline and everything else as an attachment. Use `application/octet-stream` when identification is inconclusive.
+- **Explicit `attachment`:** offer any Representation as a download.
+- **Explicit `inline`:** require eligibility or return `422`. Never display HTML, Raw SVG or unidentified content inline. A PDF is delivered unchanged to the viewer, not rendered or sanitized by the proxy.
+
+Generate `Content-Disposition` independently of storage metadata. Validate custom filenames, reject path components and header injection, and reject extensions incompatible with the requested transformation format. When no filename is supplied, derive a safe name from the last component of the decoded object name. Replace the extension for transformed output or supply a missing extension when the type is known. Use a safe fallback if necessary. Support international names via [RFC 6266](https://www.rfc-editor.org/rfc/rfc6266#section-4.3) and [RFC 8187](https://www.rfc-editor.org/rfc/rfc8187#section-3.2.1).
+
+## Raw delivery
+
+Stream with backpressure and bounded buffers, without a proxy-level file size or total transfer time limit. Infrastructure limits still apply. Raw delivery is independent of image processing: an animated GIF may be streamed even though it cannot be transformed.
+
+| Authorized `GET` | Response |
+| --- | --- |
+| Full file | `200` with the unchanged bytes. |
+| One satisfiable range (`bytes=10-99`, `bytes=10-` or `bytes=-100`) | `206` with exactly the requested portion and a `Content-Range` including total size. |
+| Unsatisfiable single range | `416` with `Content-Range: bytes */{size}`. |
+| Multiple ranges | Ignore the range request and serve the full Representation. |
+| Matching `If-None-Match`, or unmodified since `If-Modified-Since` when no `If-None-Match` is present | `304` without a body. Evaluate before ranges. |
+| `If-Range` with a range | Honor the range only if the validator matches; otherwise return the full `200` response. |
+
+For `200` and `206`, provide `Accept-Ranges: bytes`, accurate `Content-Length`, `Last-Modified` and a strong `ETag` tied to object identity and generation. Follow [HTTP conditional request semantics](https://www.rfc-editor.org/rfc/rfc9110#section-13). After committing headers, terminate a failed stream rather than appending an error body or attempting transparent recovery.
+
+## Image Transformations
+
+| Phase | Inputs added | Outputs | Required pairs |
+| --- | --- | --- | --- |
+| 1 | JPEG, PNG, WebP, AVIF | JPEG, PNG, WebP, AVIF | 16 |
+| 2 | HEIC, GIF, TIFF, JPEG XL, BMP, ICO, static SVG | Same four raster formats | 28 additional, 44 total |
+
+Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. Never fall back to Raw delivery.
+
+1. Correct EXIF orientation before sizing. Fit within the requested width and/or height while preserving proportions. Never crop, pad, stretch or enlarge raster images. Without dimensions, retain the oriented raster dimensions.
+2. Normalize colors to sRGB before stripping embedded color profiles and unnecessary metadata. Preserve transparency where supported; composite onto white for JPEG.
+3. Always re-encode, even when the requested format and dimensions match the input. Ignore `Range` for transformations and do not generate transformed-image validators in Phase 1. Return the actual dimensions in `X-Result-Width` and `X-Result-Height`, without extra Raw metadata headers.
+
+Phase 2 requires revisiting decoder isolation. SVG needs at least one requested dimension and may render above its intrinsic size. Require isolated, bounded rasterization without external resources, scripts, animation or a Raw SVG fallback.
+
+### Initial server-controlled encoding profiles
+
+| Format | Default |
+| --- | --- |
+| JPEG | Quality 80 |
+| PNG | Lossless, compression level 6 |
+| WebP | Lossy, quality 79, effort 4 |
+| AVIF | Lossy, quality 63, favor faster encoding |
+
+### Transformation limits
+
+| Limit | Default |
+| --- | ---: |
+| Raw input bytes | 32 MiB |
+| Input pixels | 50,000,000 |
+| Input width or height | 16,384 px |
+| Requested and resulting width or height | 8,192 px |
+| Encoded output bytes | 10 MiB |
+
+There is no separate output megapixel limit. An 8,000 × 6,000 input can be converted at full resolution; a 12,000 × 4,000 input needs resizing to fit the output dimensions. Both must also meet the byte limits. Reject over-limit results before committing a success response; do not silently resize further or lower quality.
+
+## Runtime and operations
+
+Ship one self-hostable Rust container. Use Tokio and Hyper for asynchronous streaming. In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
+
+Configure the service through environment variables. Validate the public hostname, Bucket Alias mappings, named keys, encoding profiles and limits at startup. Fail startup on malformed configuration, duplicate aliases, invalid keys or inconsistent limits. Changes require restart or redeployment, not a management API or hot reload.
+
+### Configurable per-instance defaults
+
+| Setting | Default |
+| --- | ---: |
+| Active Raw streams | 64, no waiting queue |
+| Active Image Transformations | 2 |
+| Waiting Image Transformations | 64 |
+| Maximum queue wait | 10 s |
+| Transformation deadline after admission, including GCS download, decoding and encoding | 30 s |
+| libvips concurrency per image | 1 |
+| Raw GCS connection / initial response headers | 5 s / 15 s |
+| Raw GCS read inactivity / client write inactivity | 30 s / 30 s |
+| `Retry-After` on saturation | 2 s |
+
+Keep Raw and transformation capacity independent. Admit transformations before downloading inputs; queued requests hold no image buffers. Return `503` with `Retry-After: 2` when capacity and any waiting allowance are exhausted. Account for downstream backpressure when timing inactivity.
+
+Hold the transformation permit until native work has stopped and the encoded response buffer has been released. A slow write can retain a permit, not a blocking thread. A timeout or disconnect does not forcibly stop a running native operation. These limits bound concurrency, not total process memory.
+
+### HTTP errors
+
+For errors detected before sending headers, return a small JSON body with a stable machine-readable code, for example `{"error":"unsupported_image_format"}`. Do not expose physical bucket names, credentials, request URLs or internal diagnostics. Infrastructure-generated errors can differ.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Malformed or noncanonical Delivery URL |
+| `403` | Missing, expired or invalid authorization |
+| `404` | Unknown Bucket Alias or missing object |
+| `405` | Unsupported method |
+| `416` | Unsatisfiable byte range |
+| `422` | Unsupported or unacceptable Delivery, including ineligible inline media or an invalid or over-limit transformation |
+| `502` | Unexpected storage failure |
+| `503` | Capacity exhausted or queue wait expired |
+| `504` | Upstream or processing deadline exceeded |
+
+### Health and logging
+
+- Unsigned `GET /livez` checks that the process is alive. `GET /readyz` checks that configuration and image processing are initialized. Return `200` on success and `503` otherwise, without GCS calls or diagnostic details. Keep both paths off the public media route.
+- Emit one [Google Cloud structured log](https://docs.cloud.google.com/logging/docs/structured-logging.md.txt) JSON object per line to stdout. Use `severity`, `message`, safe `httpRequest` fields and `logging.googleapis.com/trace` when available. Omit `httpRequest.requestUrl`. Include operation, timings, sizes and output format as applicable. Never log Signed URLs, query strings, object names, filenames or credentials, including in errors.
+
+## Caching and deployment
+
+The proxy sends `Cache-Control: private, no-store` to recipients. Cloud CDN's [signed-request caching](https://docs.cloud.google.com/cdn/docs/using-signed-urls) is separate from browser caching and Signed URL expiration. A five-minute grant can populate an entry reusable by another authorized request after the first grant expires. Changing encoding profiles does not change the URL; cached output may survive a rollout until refresh or operator invalidation.
+
+The following are **infrastructure recommendations**, not proxy features:
+
+- Use a dedicated media hostname isolated from application authentication cookies. Restrict direct origin access; do not rely on ingress restrictions alone for authorization.
+- Start with one-hour signed response freshness and negative caching disabled. Manage key rotation and cache invalidation outside the proxy.
+- Leave CORS disabled by default. When needed, configure explicit allowed origins, preflights, methods and exposed response headers at the load balancer, including the result dimensions. Do not enable credentialed CORS. Verify behavior on cache hits.
+- Disable or exclude infrastructure access logs that expose bearer credentials. Application log redaction alone is insufficient.
+
+## Verification
+
+### Infrastructure proof of concept
+
+Before implementing the proxy, use a disposable diagnostic origin in `every-media-proxy-poc`. The candidate topology is a global external Application Load Balancer with a Cloud CDN-enabled backend service, a serverless network endpoint group and Cloud Run. Manage all PoC infrastructure changes through Terraform. On any failure, including a permissions failure, stop and report it; do not bypass Terraform or work around the failure.
+
+| Experiment | Evidence required |
+| --- | --- |
+| Origin authorization | Observe the URL and headers delivered for full and prefix grants, including `x-client-request-url`. Verify how client-supplied or duplicate headers are handled and that signed evidence can be bound to the actual Delivery. |
+| Cache sharing and isolation | Different valid signatures can reuse the same Delivery. Expired, invalid, out-of-scope and unsigned requests cannot obtain it. Verify client cache headers independently of edge freshness. |
+| CORS | Check preflights and exposed headers. Alternate allowed and disallowed origins against the same cached URL and verify each receives the correct headers on misses and hits. |
+| Negative caching | Request a missing object with a valid Signed URL, upload it, then retry immediately. Verify that the first `404` does not hide the new object. |
+| Streaming and revalidation | Exercise files larger than 32 MiB, full and partial responses, seeks, CDN-generated range fills, conditional requests, `304` and expiration during transfers. Verify lengths, validators and authorization context on origin requests. |
+| Privacy | Inspect which URL components reach load balancer, CDN and Cloud Run logs, including on cache hits. |
+
+These are unverified behaviors, not guarantees. If the topology cannot support independent origin validation, revisit the design rather than accepting unverifiable requests. Cloud Run is a candidate reference deployment, not a requirement for running the container.
+
+### Release criteria
+
+- Publish runnable Signing Application examples and interoperability vectors. Test canonical paths, distinct object names, full and prefix scope, expired and tampered URLs, and denial before storage access.
+- Exercise the HTTP contract for Raw and transformed Deliveries, including presentation, ranges, validators, generation changes, streaming interruptions, backpressure, deadlines, queue saturation and log privacy.
+- Test the distributable container against every input/output pair for the supported phase. Missing codecs fail verification rather than skipping tests. Include malformed, animated, multi-image and over-limit inputs.
+- Assert format, dimensions, orientation, transparency, metadata removal and relevant headers. Compare decoded images against references with appropriate visual tolerances, not byte equality across codec upgrades. Benchmark quality, size, latency, memory and burst behavior before finalizing production defaults.
+
+## Out of scope
+
+Other storage providers or CDNs, arbitrary remote URL fetching, uploads and storage management, application sessions or custom authorization, signed cookies, a signing endpoint, language-specific SDKs, persistent state, `HEAD`, `/info`, automatic format negotiation, animated transformations, PDF rendering or sanitization, and an application cache-invalidation API.
