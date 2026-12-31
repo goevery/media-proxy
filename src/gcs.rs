@@ -43,6 +43,7 @@ pub(crate) struct ObjectRead {
 pub(crate) enum Error {
     NotFound,
     Unsatisfiable { size: Option<u64> },
+    TooLarge,
     UnsupportedEncoding,
     Timeout,
     Upstream,
@@ -67,6 +68,38 @@ impl Client {
             credentials,
             endpoint: ENDPOINT.to_owned(),
         })
+    }
+
+    /// Download a whole object into contiguous memory, bounded by the caller's limit.
+    pub(crate) async fn download(
+        &self,
+        delivery: &AuthorizedDelivery<'_>,
+        max_bytes: usize,
+    ) -> Result<Bytes, Error> {
+        let mut object = self.read(delivery, None, None).await?;
+        if object.size > max_bytes as u64 {
+            return Err(Error::TooLarge);
+        }
+
+        // Keep a single chunk as-is. Only fragmented inputs need a new buffer.
+        let Some(first) = object.chunk().await? else {
+            return Ok(Bytes::new());
+        };
+        let Some(second) = object.chunk().await? else {
+            return Ok(first);
+        };
+
+        // ObjectRead rejects excess bytes before we append them and checks for early EOF.
+        let mut input = Vec::with_capacity(object.size as usize);
+        for chunk in [first, second] {
+            input.extend_from_slice(&chunk);
+        }
+
+        while let Some(chunk) = object.chunk().await? {
+            input.extend_from_slice(&chunk);
+        }
+
+        Ok(Bytes::from(input))
     }
 
     pub(crate) async fn read(

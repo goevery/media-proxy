@@ -18,8 +18,14 @@ async fn raw_slot_is_owned_by_the_body_until_eof_or_drop() {
         assert_eq!(excess.headers()[CACHE_CONTROL], "private, no-store");
         assert_eq!(bytes(excess).await, r#"{"error":"overloaded"}"#);
 
+        let (_, image) = tokio::join!(
+            object(&storage, "/private-media/a", JPEG.len(), JPEG),
+            server.handle(signed("/photos/YQ/image/format:webp"), before_expiry())
+        );
+        assert_eq!(image.status(), StatusCode::OK);
+        assert!(!image.headers().contains_key(RETRY_AFTER));
+
         for (path, expected) in [
-            ("/photos/YQ/image/format:webp", StatusCode::NOT_IMPLEMENTED),
             ("/unknown/YQ/raw", StatusCode::NOT_FOUND),
             ("/photos//raw", StatusCode::BAD_REQUEST),
         ] {
@@ -321,32 +327,5 @@ async fn empty_files_and_unacceptable_inline_requests_do_not_leak_slots() {
             assert_eq!(response.headers()[CONTENT_LENGTH], "0");
             assert!(bytes(response).await.is_empty());
         }
-    }
-}
-
-#[tokio::test]
-async fn maps_pre_header_failures_without_exposing_storage_details() {
-    let (server, storage) = origin().await;
-    for (status, headers, expected, code) in [
-        (404, "", 404, "not_found"),
-        (403, "", 502, "storage_failure"),
-        (504, "", 504, "timeout"),
-        (
-            200,
-            "Content-Encoding: gzip\r\n",
-            422,
-            "unacceptable_delivery",
-        ),
-    ] {
-        let reply = async {
-            let mut socket = accept(&storage, "/private-media/photo.jpg").await;
-            let response =
-                format!("HTTP/1.1 {status} Private\r\n{headers}Content-Length: 6\r\n\r\nsecret");
-            socket.write_all(response.as_bytes()).await.unwrap();
-        };
-        let (_, response) = tokio::join!(reply, server.handle(raw(), before_expiry()));
-        assert_eq!(response.status(), expected);
-        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
-        assert_eq!(bytes(response).await, format!(r#"{{"error":"{code}"}}"#));
     }
 }

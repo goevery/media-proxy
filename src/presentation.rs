@@ -1,4 +1,4 @@
-//! Raw response headers derived from the bytes and the requested Delivery, not GCS metadata.
+//! Response headers derived from the Representation and requested Delivery, not GCS metadata.
 
 use crate::delivery::{DeliveryRequest, Disposition, valid_filename};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -33,39 +33,57 @@ pub(crate) fn raw(request: &DeliveryRequest<'_>, prefix: &[u8]) -> Option<Presen
             | "audio/x-flac"
             | "application/pdf"
     );
-    let disposition = match request.disposition {
-        Some(Disposition::Attachment) => "attachment",
-        Some(Disposition::Inline) if !inline => return None,
-        _ if inline => "inline",
-        _ => "attachment",
-    };
-
-    let mut filename = request
-        .filename
-        .as_deref()
-        .unwrap_or_else(|| {
-            request
-                .object
-                .rsplit('/')
-                .next()
-                .filter(|name| valid_filename(name))
-                .unwrap_or("file")
-        })
-        .to_owned();
-    if let Some(kind) = kind
-        && !filename.contains('.')
-    {
-        filename.push('.');
-        filename.push_str(kind.extension());
+    if !inline && request.disposition == Some(Disposition::Inline) {
+        return None;
     }
+
+    let filename = filename(request, kind.map(|kind| kind.extension()));
 
     Some(Presentation {
         content_type,
-        content_disposition: content_disposition(disposition, &filename),
+        content_disposition: content_disposition(request, inline, &filename),
     })
 }
 
-fn content_disposition(disposition: &str, filename: &str) -> String {
+pub(crate) fn webp(request: &DeliveryRequest<'_>) -> Presentation {
+    let filename = filename(request, Some("webp"));
+
+    Presentation {
+        content_type: "image/webp",
+        content_disposition: content_disposition(request, true, &filename),
+    }
+}
+
+fn filename(request: &DeliveryRequest<'_>, extension: Option<&str>) -> String {
+    let name = request.filename.as_deref().unwrap_or_else(|| {
+        request
+            .object
+            .rsplit('/')
+            .next()
+            .filter(|name| valid_filename(name))
+            .unwrap_or("file")
+    });
+    let Some(extension) = extension else {
+        return name.to_owned();
+    };
+
+    // Only replace an existing extension on a name derived for a transformation.
+    let stem = match name.rsplit_once('.') {
+        Some(_) if request.is_raw() || request.filename.is_some() => return name.to_owned(),
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+
+    format!("{stem}.{extension}")
+}
+
+fn content_disposition(request: &DeliveryRequest<'_>, inline: bool, filename: &str) -> String {
+    let disposition = if inline && request.disposition != Some(Disposition::Attachment) {
+        "inline"
+    } else {
+        "attachment"
+    };
+
     // Keep a quoted ASCII fallback for older clients and preserve the original
     // UTF-8 name via RFC 8187 when the fallback would be lossy.
     let fallback = filename.replace(
@@ -108,6 +126,34 @@ mod tests {
         let headers = raw(&request, b"%PDF-1.7").unwrap();
         assert_eq!(headers.content_type, "application/pdf");
         assert!(headers.content_disposition.starts_with("inline;"));
+    }
+
+    #[test]
+    fn webp_replaces_derived_extensions_and_preserves_compatible_custom_names() {
+        for (object, expected) in [
+            ("folder/photo.v2.jpeg", "photo.v2.webp"),
+            ("folder/photo", "photo.webp"),
+            ("folder/", "file.webp"),
+            ("folder/invalid\nname.jpg", "file.webp"),
+        ] {
+            let path = format!(
+                "/photos/{}/image/format:webp,disposition:inline",
+                URL_SAFE_NO_PAD.encode(object)
+            );
+            let request = DeliveryRequest::parse(&path).unwrap();
+            assert_eq!(
+                webp(&request).content_disposition,
+                format!(r#"inline; filename="{expected}""#)
+            );
+        }
+
+        let name = URL_SAFE_NO_PAD.encode("café.WEBP");
+        let path = format!("/photos/YQ/image/format:webp,disposition:attachment,filename:{name}");
+        let request = DeliveryRequest::parse(&path).unwrap();
+        assert_eq!(
+            webp(&request).content_disposition,
+            r#"attachment; filename="caf_.WEBP"; filename*=UTF-8''caf%C3%A9%2EWEBP"#
+        );
     }
 
     #[test]

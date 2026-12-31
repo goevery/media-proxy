@@ -150,6 +150,47 @@ async fn sends_an_authenticated_get_and_streams_before_the_object_finishes() {
 }
 
 #[tokio::test]
+async fn bounded_downloads_return_exact_bytes_for_small_and_fragmented_objects() {
+    let delivery = AuthorizedDelivery::for_test("private-media", PATH);
+    let data: Vec<_> = (0..200_000).map(|i| (i % 251) as u8).collect();
+    for size in [0, 42, data.len()] {
+        let (client, listener) = mock().await;
+        let send = async {
+            let (request, mut socket) = accept(listener).await;
+            assert!(!request.contains("\r\nrange:"));
+            let headers = format!("HTTP/1.1 200 OK\r\n{VALIDATORS}Content-Length: {size}\r\n\r\n");
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            for chunk in data[..size].chunks(4096) {
+                socket.write_all(chunk).await.unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(send, client.download(&delivery, size));
+        assert_eq!(result.unwrap(), &data[..size]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_downloads_check_the_stream_against_the_stored_size() {
+    let delivery = AuthorizedDelivery::for_test("private-media", PATH);
+    for (size, error) in [
+        (2, Error::Upstream),
+        (4, Error::Upstream),
+        (5, Error::TooLarge),
+    ] {
+        let (client, listener) = mock().await;
+        let send = async {
+            let (_, mut socket) = accept(listener).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n{VALIDATORS}x-goog-stored-content-length: {size}\r\nConnection: close\r\n\r\nabc"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let (_, result) = tokio::join!(send, client.download(&delivery, 4));
+        assert_eq!(result.unwrap_err(), error);
+    }
+}
+
+#[tokio::test]
 async fn selects_the_same_generation_for_closed_open_and_suffix_reads() {
     for (range, wire, span, expected_range) in [
         (ByteRange::Closed { first: 1, last: 3 }, "1-3", "1-3", 1..4),

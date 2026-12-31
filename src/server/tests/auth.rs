@@ -98,21 +98,13 @@ async fn verifies_before_parsing_resolving_or_contacting_storage() {
         }
 
         for path in [
-            "/photos/cGhvdG8uanBn/image/format:jpeg",
-            "/photos/cGhvdG8uanBn/image/width:320,format:webp,disposition:attachment",
-        ] {
-            let response = server.handle(signed(path), before_expiry()).await;
-            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-            assert_eq!(bytes(response).await, r#"{"error":"not_implemented"}"#);
-        }
-
-        for path in [
             "/",
             "/unknown",
             "/unknown/YQ/raw",
             "/private-media/YQ/raw",
             "/photos//raw",
             "/photos/cGhvdG8uanBn/image/width:8193,format:jpeg",
+            IMAGE,
             "/photos/cGhvdG8uanBn/image/format:jpg?Signature=secret",
             "/photos/cGhvdG8uanBn/image/width:320?format=webp",
             "/photos/cGhvdG8uanBn/raw",

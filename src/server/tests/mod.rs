@@ -9,11 +9,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 mod auth;
+mod image;
 mod ranges;
 mod raw;
 
 const EXPIRES: u64 = 4_102_444_800;
 const RAW: &str = "http://media.example.com/photos/cGhvdG8uanBn/raw";
+const IMAGE: &str = "/photos/cGhvdG8uanBn/image/format:webp";
 // Independent full-URL signature for the HTTPS equivalent of RAW, until 2100.
 const QUERY: &str = "Expires=4102444800&KeyName=test&Signature=0jUVQcKp5Rk83yjexsB3xZaaubM=";
 // A prefix grant for https://media.example.com/ lets us test paths independently.
@@ -46,6 +48,7 @@ fn server(endpoint: &str) -> Arc<Server> {
         buckets,
         gcs::Client::for_test(endpoint),
         crate::raw::Handler::new(1),
+        crate::image::Handler::new(1, 1, crate::MAX_TRANSFORMATION_QUEUE_WAIT),
     ))
 }
 
@@ -131,4 +134,34 @@ async fn get(sender: &mut client::SendRequest<String>, request: Request<()>) -> 
 
 async fn bytes(response: Response<Body>) -> Bytes {
     response.into_body().collect().await.unwrap().to_bytes()
+}
+
+#[tokio::test]
+async fn maps_pre_header_failures_without_exposing_storage_details() {
+    let (server, storage) = origin().await;
+    for (status, headers, expected, code) in [
+        (404, "", 404, "not_found"),
+        (403, "", 502, "storage_failure"),
+        (504, "", 504, "timeout"),
+        (
+            200,
+            "Content-Encoding: gzip\r\n",
+            422,
+            "unacceptable_delivery",
+        ),
+    ] {
+        for request in [raw(), signed(IMAGE)] {
+            let reply = async {
+                let mut socket = accept(&storage, "/private-media/photo.jpg").await;
+                let response = format!(
+                    "HTTP/1.1 {status} Private\r\n{headers}Content-Length: 6\r\n\r\nsecret"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            };
+            let (_, response) = tokio::join!(reply, server.handle(request, before_expiry()));
+            assert_eq!(response.status(), expected);
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+            assert_eq!(bytes(response).await, format!(r#"{{"error":"{code}"}}"#));
+        }
+    }
 }

@@ -133,7 +133,7 @@ For `200` and `206`, provide `Accept-Ranges: bytes`, accurate `Content-Length`, 
 | 1 | JPEG, PNG, WebP, AVIF | JPEG, PNG, WebP, AVIF | 16 |
 | 2 | HEIC, GIF, TIFF, JPEG XL, BMP, ICO, static SVG | Same four raster formats | 28 additional, 44 total |
 
-Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. Never fall back to Raw delivery.
+Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. For JPEG, require a single datastream ending at the object boundary; a thumbnail embedded in a metadata segment is not a second image. Never fall back to Raw delivery.
 
 1. Correct EXIF orientation before sizing. Fit within the requested width and/or height while preserving proportions. Never crop, pad, stretch or enlarge raster images. Without dimensions, retain the oriented raster dimensions.
 2. Normalize colors to sRGB before stripping embedded color profiles and unnecessary metadata. Preserve transparency where supported; composite onto white for JPEG.
@@ -211,6 +211,7 @@ For errors detected before sending headers, return a small JSON body with a stab
 | `405` | Unsupported method |
 | `416` | Unsatisfiable byte range |
 | `422` | Unsupported or unacceptable Delivery, including ineligible inline media or an invalid or over-limit transformation |
+| `500` | Unexpected internal failure, such as a transformation worker failing to return a result |
 | `502` | Unexpected storage failure |
 | `503` | Capacity exhausted or queue wait expired |
 | `504` | Upstream or Image Transformation deadline exceeded before sending headers |

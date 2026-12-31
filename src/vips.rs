@@ -11,10 +11,6 @@ pub(crate) struct Limits {
     pub(crate) max_output_bytes: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "not yet served by the HTTP stub")
-)]
 #[derive(Debug)]
 pub(crate) struct Webp {
     pub(crate) bytes: Vec<u8>,
@@ -58,11 +54,41 @@ pub(crate) fn jpeg_to_webp(
         return Err(Error::LimitExceeded);
     }
 
-    if input.is_empty() {
-        return Err(Error::InvalidImage);
-    }
+    check_jpeg_framing(input)?;
 
     ffi::jpeg_to_webp(input, max_width, max_height, limits)
+}
+
+// libjpeg stops at the first end marker. Require one complete datastream,
+// skipping length-delimited segments that may contain JPEG thumbnails.
+fn check_jpeg_framing(input: &[u8]) -> Result<(), Error> {
+    use Error::InvalidImage;
+
+    let mut remaining = input.strip_prefix(b"\xff\xd8").ok_or(InvalidImage)?;
+    while let Some(offset) = memchr::memchr(0xff, remaining) {
+        remaining = &remaining[offset + 1..];
+        while let [0xff, rest @ ..] = remaining {
+            remaining = rest; // Marker fill bytes.
+        }
+
+        let (&marker, payload) = remaining.split_first().ok_or(InvalidImage)?;
+        remaining = match marker {
+            0x00 | 0x01 | 0xd0..=0xd7 => payload, // Stuffed data, TEM or restart.
+            0xd9 if payload.is_empty() => return Ok(()),
+            0xd8 | 0xd9 => return Err(InvalidImage),
+            _ => {
+                // The big-endian length includes its own two bytes.
+                let length = u16::from_be_bytes(*payload.first_chunk().ok_or(InvalidImage)?);
+                if length < 2 {
+                    return Err(InvalidImage);
+                }
+
+                payload.get(usize::from(length)..).ok_or(InvalidImage)?
+            }
+        };
+    }
+
+    Err(InvalidImage)
 }
 
 #[cfg(test)]
@@ -107,6 +133,41 @@ mod tests {
                 Error::InvalidImage
             );
         }
+    }
+
+    #[test]
+    fn rejects_malformed_marker_lengths_and_trailing_data() {
+        for input in [
+            b"\xff\xd8\xff".as_slice(),
+            b"\xff\xd8\xff\xe1\x00",
+            b"\xff\xd8\xff\xe1\x00\x01\xff\xd9",
+            b"\xff\xd8\xff\xe1\xff\xff\xff\xd9",
+        ] {
+            assert_eq!(check_jpeg_framing(input), Err(Error::InvalidImage));
+        }
+
+        let trailing = [JPEG, b"extra"].concat();
+        assert_eq!(check_jpeg_framing(&trailing), Err(Error::InvalidImage));
+    }
+
+    #[test]
+    fn rejects_multiple_jpeg_streams_but_allows_an_embedded_thumbnail() {
+        // A JFXX APP0 segment can contain a complete JPEG thumbnail.
+        let mut input = b"\xff\xd8\xff\xe0".to_vec();
+        let length = (2 + b"JFXX\0\x10".len() + JPEG.len()) as u16;
+        input.extend_from_slice(&length.to_be_bytes());
+        input.extend_from_slice(b"JFXX\0\x10");
+        input.extend_from_slice(JPEG);
+        input.extend_from_slice(&JPEG[2..]);
+
+        let image = jpeg_to_webp(&input, 12, 64, LIMITS).unwrap();
+        assert_eq!((image.width, image.height), (12, 24));
+
+        input.extend_from_slice(JPEG);
+        assert_eq!(
+            jpeg_to_webp(&input, 12, 64, LIMITS).unwrap_err(),
+            Error::InvalidImage
+        );
     }
 
     #[test]

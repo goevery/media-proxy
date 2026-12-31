@@ -5,8 +5,9 @@ your bucket public or sending files through your app. The proxy targets Cloud Ru
 behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
-> **In development.** Signed Raw requests stream full or partial files from Google
-> Cloud Storage. Image Transformations are planned.
+> **In development.** Signed requests can stream full or partial Raw files from
+> Google Cloud Storage or transform a JPEG into a WebP image. Other image format
+> combinations are planned.
 
 ## Run locally
 
@@ -22,15 +23,15 @@ cargo run --locked
 ```
 
 The origin accepts only cleartext HTTP/2 (`h2c`). Test it directly with an
-HTTP/2-enabled curl in another terminal. This example uses the image endpoint
-so it tests authorization without contacting storage:
+HTTP/2-enabled curl in another terminal. This signed request deliberately exceeds
+an image dimension limit so it tests authorization without contacting storage:
 
 ```sh
 curl -i --http2-prior-knowledge -H 'Host: media.example.com' \
-  'http://127.0.0.1:8787/photos/cGhvdG8uanBn/image/width:320,format:webp?Expires=4102444800&KeyName=test&Signature=XF864-GcJAMExUA_5Z3I89BBO_w='
+  'http://127.0.0.1:8787/photos/cGhvdG8uanBn/image/width:8193,format:webp?Expires=4102444800&KeyName=test&Signature=S6YxFNbXtzdUJvx5q2g3UzGe3HE='
 ```
 
-Expect `HTTP/2 501` and `{"error":"not_implemented"}`. Remove the query string
+Expect `HTTP/2 422` and `{"error":"unacceptable_delivery"}`. Remove the query string
 and expect `403` instead. The signature covers the public **HTTPS** URL, not
 the local address. Recipients connect to the load balancer over HTTPS.
 
@@ -56,7 +57,7 @@ Only configured aliases work in URLs. Never repurpose an alias for unrelated
 content: existing Signed URLs still refer to it.
 
 The storage client uses Google Cloud Application Default Credentials (ADC).
-For local Raw reads, run `gcloud auth application-default login` or set
+For local storage reads, run `gcloud auth application-default login` or set
 `GOOGLE_APPLICATION_CREDENTIALS` to a valid ADC file. On Cloud Run, use the
 attached service account. The runtime identity needs `storage.objects.get` on
 the configured objects. Startup doesn’t fetch a token or check bucket permissions.
@@ -71,7 +72,7 @@ opens its socket only after initialization and has no health endpoints.
 | --- | --- | --- |
 | `GET /{alias}/{object}/raw` | File exactly as stored | `200`, `206` or `304` |
 | `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `200`, `206` or `304` |
-| `GET /{alias}/{object}/image/{options}` | Resized or converted image | `501 Not Implemented` |
+| `GET /{alias}/{object}/image/{options}` | JPEG converted to WebP, optionally resized | `200` |
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
 valid signature, even malformed or unknown paths return `403`.
@@ -88,20 +89,42 @@ are rejected. A compressed archive stored without that encoding remains eligible
 - With `If-Range`, the strong ETag or modification date must match exactly.
   Otherwise the server ignores the range and returns the complete file.
 
-The first 4 KiB determine the media type, not the filename or storage metadata.
+Raw media type detection uses the first 4 KiB, not filenames or storage metadata.
 Recognized JPEG, PNG, WebP, AVIF, GIF, MP4, WebM, MOV, MP3, M4A, AAC, Ogg, WAV,
 FLAC and PDF files default to inline display. Other files are attachments;
 unrecognized content uses `application/octet-stream`. Force a download with
 `disposition:attachment`. Explicit `disposition:inline` requires an eligible type.
 Type detection does not validate or sanitize files.
 
-Each instance admits up to 64 concurrent Raw requests across all Bucket Aliases.
-If all slots are occupied, additional Raw requests receive `503` with
-`Retry-After: 2` instead of waiting. Image Transformations don’t use these slots.
+Image Transformations currently require one JPEG and `format:webp`. Embedded
+thumbnails are allowed, but data after the JPEG end marker returns `422`.
+The proxy corrects EXIF orientation, fits within the requested bounds without
+cropping or enlarging, and strips metadata. Responses include
+`Content-Type: image/webp` and `Content-Length`. `X-Result-Width` and
+`X-Result-Height` report the actual dimensions in pixels. The default is inline
+with a `.webp` filename. The proxy ignores ranges and conditional headers and
+never substitutes the Raw file.
+
+Inputs are limited to 32 MiB, 50 million pixels and 16,384 pixels per side.
+Results are limited to 10 MiB and 8,192 pixels per side. If a result would
+exceed a limit, the proxy returns `422` instead of silently resizing it further.
+
+Each instance has independent limits for Raw requests and Image Transformations,
+shared across all Bucket Aliases:
+
+- **Raw:** 64 active requests, no waiting queue.
+- **Image Transformations:** 2 active requests and up to 64 waiting for at most
+  10 seconds each. After admission, downloading, processing and writing the
+  response share one 30-second deadline. Expiry returns `504` before headers
+  or resets the unfinished stream afterward. The slot stays occupied until
+  processing ends and the encoded buffer is released, even on disconnect.
+
+When capacity is exhausted or the queue wait expires, the server returns `503`
+with `Retry-After: 2`.
 
 If the HTTP/2 peer blocks a Raw write for 30 seconds, the origin resets that
 stream and frees its slot. Each partial write restarts the timer. Waiting for GCS
-has a separate 30-second read inactivity limit. Neither limits total download time.
+has a separate 30-second read inactivity limit. Neither limits total Raw download time.
 
 | Request | Status | JSON `error` |
 | --- | --- | --- |
@@ -110,11 +133,11 @@ has a separate 30-second read inactivity limit. Neither limits total download ti
 | Unknown `GET` route, Bucket Alias or missing object | `404` | `not_found` |
 | Method other than `GET` | `405` | `method_not_allowed` |
 | Unsatisfiable single byte range | `416` | `range_not_satisfiable` |
-| Unsupported encoding, ineligible inline media, excessive dimension or incompatible output extension | `422` | `unacceptable_delivery` |
-| Image Transformation not yet implemented | `501` | `not_implemented` |
+| Unsupported encoding, ineligible inline media, invalid or unsupported transformation, exceeded image limit or incompatible extension | `422` | `unacceptable_delivery` |
+| Unexpected internal failure | `500` | `internal_error` |
 | Storage or credential failure | `502` | `storage_failure` |
-| Raw capacity exhausted | `503` | `overloaded` |
-| Storage timeout | `504` | `timeout` |
+| Capacity exhausted or queue wait expired | `503` | `overloaded` |
+| Storage timeout or Image Transformation deadline exceeded | `504` | `timeout` |
 
 `405` includes `Allow: GET`. `HEAD` responses have no body.
 
@@ -142,13 +165,13 @@ options. Write dimensions in decimal without leading zeros.
 | --- | --- | --- |
 | `width` | Image | Maximum width in pixels, 1–8192 |
 | `height` | Image | Maximum height in pixels, 1–8192 |
-| `format` | Image | Required: `jpeg`, `png`, `webp`, or `avif` |
+| `format` | Image | Required: `webp`. Planned: `jpeg`, `png`, `avif` (currently `422`). |
 | `disposition` | Both | `inline` or `attachment` |
 | `filename` | Both | Complete filename encoded like the object name |
 
 Custom filenames must not contain path separators or control characters. For
-images, any extension must match the output format (`.jpg` and `.jpeg` both
-match `format:jpeg`).
+transformed images, any extension must match the output format. If there is no
+extension, the proxy adds `.webp`.
 
 ### Signed URLs
 
