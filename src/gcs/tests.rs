@@ -138,7 +138,7 @@ async fn sends_an_authenticated_get_and_streams_before_the_object_finishes() {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600)
     );
     assert_eq!(read.size, 6);
-    assert_eq!(read.bytes, 0..6);
+    assert_eq!(read.range, 0..6);
     assert_eq!(read.chunk().await.unwrap().unwrap(), "abc");
 
     pause();
@@ -151,7 +151,7 @@ async fn sends_an_authenticated_get_and_streams_before_the_object_finishes() {
 
 #[tokio::test]
 async fn selects_the_same_generation_for_closed_open_and_suffix_reads() {
-    for (range, wire, span, bytes) in [
+    for (range, wire, span, expected_range) in [
         (ByteRange::Closed { first: 1, last: 3 }, "1-3", "1-3", 1..4),
         (
             ByteRange::Closed {
@@ -173,7 +173,7 @@ async fn selects_the_same_generation_for_closed_open_and_suffix_reads() {
         assert!(request.contains(&format!("\r\nrange: bytes={wire}\r\n")));
 
         let mut read = result.unwrap();
-        assert_eq!(read.bytes, bytes);
+        assert_eq!(read.range, expected_range);
         assert_eq!(read.size, 5);
         assert_eq!(read.chunk().await.unwrap().unwrap(), "xyz");
         assert_eq!(read.chunk().await.unwrap(), None);
@@ -184,7 +184,7 @@ async fn selects_the_same_generation_for_closed_open_and_suffix_reads() {
 async fn treats_empty_objects_as_success() {
     let response = format!("HTTP/1.1 200 OK\r\n{VALIDATORS}Content-Length: 0\r\n\r\n");
     let mut read = exchange(response, None, None).await.1.unwrap();
-    assert_eq!(read.bytes, 0..0);
+    assert_eq!(read.range, 0..0);
     assert_eq!(read.chunk().await.unwrap(), None);
 }
 

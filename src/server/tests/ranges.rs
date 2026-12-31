@@ -78,6 +78,8 @@ async fn h2c_selects_exact_bytes_and_uses_the_same_validators_and_media_type() {
         ("bytes=1-4", 1..5),
         ("bytes=0-4095", 0..4096),
         ("bytes=0-5000", 0..5001),
+        ("bytes=4095-4095", 4095..4096),
+        ("bytes=4095-4096", 4095..4097),
         ("bytes=4094-4097", 4094..4098),
         ("bytes=6000-", 6000..10000),
         ("bytes=9998-11000", 9998..10000),
@@ -136,6 +138,40 @@ async fn multiple_or_malformed_ranges_are_ignored() {
         assert!(!response.headers().contains_key(CONTENT_RANGE));
         assert_eq!(bytes(response).await, JPEG);
     }
+}
+
+#[tokio::test]
+async fn h2c_revalidation_does_not_wait_for_object_bytes_unless_inline_is_required() {
+    let (server, storage) = origin().await;
+    let tag = validators(&server, &storage, JPEG).await;
+    let mut sender = h2c(server, 65535).await;
+
+    let mut automatic = raw();
+    automatic.headers_mut().insert(IF_NONE_MATCH, tag.clone());
+    let mut attachment = signed("/photos/cGhvdG8uanBn/raw/disposition:attachment");
+    attachment
+        .headers_mut()
+        .insert(IF_MODIFIED_SINCE, HeaderValue::from_static(DATE));
+
+    for request in [automatic, attachment] {
+        // Keep the storage socket open after sending only the response headers.
+        let (_socket, response) = tokio::join!(
+            object(&storage, PATH, JPEG.len(), &[]),
+            timeout(Duration::from_secs(3), get(&mut sender, request))
+        );
+        let response = response.expect("304 should not wait for the object body");
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()[ETAG], tag);
+        assert!(response.collect().await.unwrap().to_bytes().is_empty());
+    }
+
+    let mut inline = signed("/photos/cGhvdG8uanBn/raw/disposition:inline");
+    inline.headers_mut().insert(IF_NONE_MATCH, tag);
+    let (_, response) = tokio::join!(
+        object(&storage, PATH, JPEG.len(), JPEG),
+        get(&mut sender, inline)
+    );
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
 }
 
 #[tokio::test]
@@ -236,6 +272,47 @@ async fn if_range_requires_a_strong_tag_or_exact_date_and_pins_full_fallbacks() 
             assert!(!response.headers().contains_key(CONTENT_RANGE));
             assert_eq!(bytes(response).await, data.as_slice());
         }
+    }
+}
+
+#[tokio::test]
+async fn h2c_unsatisfiable_ranges_only_need_object_bytes_for_explicit_inline() {
+    let (server, storage) = origin().await;
+    let mut sender = h2c(server, 65535).await;
+    let past_end = HeaderValue::from_static("bytes=10000-");
+
+    for path in [
+        "/photos/cGhvdG8uanBn/raw",
+        "/photos/cGhvdG8uanBn/raw/disposition:attachment",
+    ] {
+        let mut request = signed(path);
+        request.headers_mut().insert(RANGE, past_end.clone());
+        let headers_only = async {
+            let mut socket = accept_read(&storage, PATH, Some(PREFIX_RANGE)).await;
+            let headers = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4095/10000\r\nContent-Length: 4096\r\nx-goog-generation: 42\r\nLast-Modified: {DATE}\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+
+            socket
+        };
+        let (_socket, response) = tokio::join!(
+            headers_only,
+            timeout(Duration::from_secs(3), get(&mut sender, request))
+        );
+        let response = response.expect("416 should not wait for the object body");
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[CONTENT_RANGE], "bytes */10000");
+    }
+
+    for (data, expected) in [
+        (JPEG, StatusCode::RANGE_NOT_SATISFIABLE),
+        (b"text".as_slice(), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let mut request = signed("/photos/cGhvdG8uanBn/raw/disposition:inline");
+        request.headers_mut().insert(RANGE, past_end.clone());
+        let (_, response) = tokio::join!(prefix(&storage, data), get(&mut sender, request));
+        assert_eq!(response.status(), expected);
     }
 }
 

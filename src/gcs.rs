@@ -33,7 +33,7 @@ pub(crate) struct ObjectRead {
     pub(crate) last_modified: SystemTime,
     pub(crate) size: u64,
     /// The portion returned by this read, with an exclusive end.
-    pub(crate) bytes: Range<u64>,
+    pub(crate) range: Range<u64>,
     remaining: u64,
     response: Response,
 }
@@ -182,14 +182,14 @@ impl ObjectRead {
 
         let date = header(headers, "last-modified")?.ok_or(Error::Upstream)?;
         let last_modified = httpdate::parse_http_date(date).map_err(|_| Error::Upstream)?;
-        let (size, bytes) = response_range(headers, range)?;
+        let (size, range) = response_range(headers, range)?;
 
         Ok(Self {
             generation,
             last_modified,
             size,
-            remaining: bytes.end - bytes.start,
-            bytes,
+            remaining: range.end - range.start,
+            range,
             response,
         })
     }
@@ -219,15 +219,15 @@ fn response_range(
         (Some(requested), Some(value)) => {
             let (span, total) = value.split_once('/').ok_or(Error::Upstream)?;
             let size = decimal(total)?;
-            let bytes = requested.resolve(size).ok_or(Error::Upstream)?;
-            if span != format!("bytes {}-{}", bytes.start, bytes.end - 1)
+            let range = requested.resolve(size).ok_or(Error::Upstream)?;
+            if span != format!("bytes {}-{}", range.start, range.end - 1)
                 || stored.is_some_and(|n| n != size)
-                || length.is_some_and(|n| n != bytes.end - bytes.start)
+                || length.is_some_and(|n| n != range.end - range.start)
             {
                 return Err(Error::Upstream);
             }
 
-            Ok((size, bytes))
+            Ok((size, range))
         }
         _ => Err(Error::Upstream),
     }

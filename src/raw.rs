@@ -1,6 +1,7 @@
 //! Raw delivery and per-instance admission.
 
 use crate::byte_range::ByteRange;
+use crate::delivery::{DeliveryRequest, Disposition};
 use crate::gcs::{self, Client, ObjectRead};
 use crate::presentation::{self, PREFIX_BYTES};
 use crate::server::{AuthorizedDelivery, Body, DeliveryResult, HttpError};
@@ -14,7 +15,7 @@ use hyper::header::{
 };
 use hyper::{HeaderMap, Response, StatusCode};
 use sha2::{Digest, Sha256};
-use std::{num::NonZeroU64, sync::Arc, time::SystemTime};
+use std::{num::NonZeroU64, ops::Range, sync::Arc, time::SystemTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Handler {
@@ -42,11 +43,6 @@ impl Handler {
 
         let requested = ByteRange::parse(headers);
         let mut object = read_start(storage, &delivery, requested).await?;
-        let (prefix, remainder) = read_prefix(&mut object).await?;
-        // An ineligible inline Delivery must fail even on a conditional GET.
-        let presentation =
-            presentation::raw(delivery.request(), &prefix).ok_or(HttpError::Unacceptable)?;
-
         let tag = etag(&delivery, object.generation);
         let mut response = Response::builder()
             .header(ACCEPT_RANGES, "bytes")
@@ -54,6 +50,8 @@ impl Handler {
             .header(LAST_MODIFIED, httpdate::fmt_http_date(object.last_modified));
 
         if not_modified(headers, &tag, object.last_modified) {
+            check_inline_eligibility(delivery.request(), &mut object).await?;
+
             return response
                 .status(StatusCode::NOT_MODIFIED)
                 .body(Body::default())
@@ -62,48 +60,40 @@ impl Handler {
 
         let range = requested.filter(|_| if_range_matches(headers, &tag, object.last_modified));
         let size = object.size;
-        let bytes = if let Some(range) = range {
-            let bytes = range
-                .resolve(size)
-                .ok_or(HttpError::Unsatisfiable { size })?;
+        let response_range = if let Some(range) = range {
+            let Some(resolved) = range.resolve(size) else {
+                check_inline_eligibility(delivery.request(), &mut object).await?;
+
+                return Err(HttpError::Unsatisfiable { size });
+            };
+
             response = response.status(StatusCode::PARTIAL_CONTENT).header(
                 CONTENT_RANGE,
-                format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
+                format!("bytes {}-{}/{size}", resolved.start, resolved.end - 1),
             );
 
-            bytes
+            resolved
         } else {
             0..size
         };
 
-        let body = if bytes == object.bytes {
-            streaming_body(prefix, remainder, Some(object), permit)
-        } else if bytes.end <= prefix.len() as u64 {
-            let selected = prefix.slice(bytes.start as usize..bytes.end as usize);
-            streaming_body(selected, Bytes::new(), None, permit)
+        let (prefix, remainder) = read_prefix(&mut object).await?;
+        let presentation =
+            presentation::raw(delivery.request(), &prefix).ok_or(HttpError::Unacceptable)?;
+
+        // The first read starts at zero. Replay its bytes only if it covers the response.
+        let replay = if response_range.end <= object.range.end {
+            Some((prefix, remainder))
         } else {
-            // The identification bytes must not leak into a seek or be replayed
-            // twice when a mismatched If-Range requires the full object.
-            let generation = object.generation;
-            let modified = object.last_modified;
-            drop(object);
-
-            let selected = storage.read(&delivery, range, Some(generation)).await?;
-            if selected.size != size
-                || selected.last_modified != modified
-                || selected.bytes != bytes
-            {
-                return Err(HttpError::Storage);
-            }
-
-            streaming_body(Bytes::new(), Bytes::new(), Some(selected), permit)
+            object = read_pinned(storage, &delivery, range, object).await?;
+            None
         };
 
         response
-            .header(CONTENT_LENGTH, bytes.end - bytes.start)
+            .header(CONTENT_LENGTH, response_range.end - response_range.start)
             .header(CONTENT_TYPE, presentation.content_type)
             .header(CONTENT_DISPOSITION, presentation.content_disposition)
-            .body(body)
+            .body(streaming_body(replay, object, response_range, permit))
             .map_err(|_| HttpError::Storage)
     }
 }
@@ -181,6 +171,19 @@ fn if_range_matches(headers: &HeaderMap, tag: &str, modified: SystemTime) -> boo
         && (value == tag || httpdate::parse_http_date(value).ok() == Some(modified))
 }
 
+/// Only explicit inline requests need content identification before a 304 or 416.
+async fn check_inline_eligibility(
+    request: &DeliveryRequest<'_>,
+    object: &mut ObjectRead,
+) -> Result<(), HttpError> {
+    if request.disposition == Some(Disposition::Inline) {
+        let (prefix, _) = read_prefix(object).await?;
+        presentation::raw(request, &prefix).ok_or(HttpError::Unacceptable)?;
+    }
+
+    Ok(())
+}
+
 /// Retain the prefix and any unused tail of the last chunk for replay. Only
 /// fragmented prefixes need a copy; a contiguous prefix shares its allocation.
 async fn read_prefix(object: &mut ObjectRead) -> Result<(Bytes, Bytes), HttpError> {
@@ -205,28 +208,54 @@ async fn read_prefix(object: &mut ObjectRead) -> Result<(Bytes, Bytes), HttpErro
     Ok((Bytes::from(prefix), chunk))
 }
 
+/// A seek or an If-Range fallback can require a second read of the same generation.
+async fn read_pinned(
+    storage: &Client,
+    delivery: &AuthorizedDelivery<'_>,
+    range: Option<ByteRange>,
+    first: ObjectRead,
+) -> Result<ObjectRead, HttpError> {
+    let generation = first.generation;
+    let size = first.size;
+    let modified = first.last_modified;
+    drop(first);
+
+    // The storage client already checks the requested generation and range.
+    let object = storage.read(delivery, range, Some(generation)).await?;
+    if object.size != size || object.last_modified != modified {
+        return Err(HttpError::Storage);
+    }
+
+    Ok(object)
+}
+
 fn streaming_body(
-    prefix: Bytes,
-    remainder: Bytes,
-    object: Option<ObjectRead>,
+    replay: Option<(Bytes, Bytes)>,
+    mut object: ObjectRead,
+    response_range: Range<u64>,
     permit: OwnedSemaphorePermit,
 ) -> Body {
     let frames = try_stream! {
         // Hold the concurrency slot for the lifetime of the download.
         let _permit = permit;
 
-        if !prefix.is_empty() {
-            yield Frame::data(prefix);
-        }
+        if let Some((prefix, remainder)) = replay && !prefix.is_empty() {
+            if response_range.end <= prefix.len() as u64 {
+                let offsets = response_range.start as usize..response_range.end as usize;
+                yield Frame::data(prefix.slice(offsets));
 
-        if !remainder.is_empty() {
-            yield Frame::data(remainder);
-        }
-
-        if let Some(mut object) = object {
-            while let Some(chunk) = object.chunk().await.map_err(|_| "storage stream interrupted")? {
-                yield Frame::data(chunk);
+                return;
             }
+
+            yield Frame::data(prefix);
+
+            if !remainder.is_empty() {
+                yield Frame::data(remainder);
+            }
+        }
+
+        while let Some(chunk) = object.chunk().await.map_err(|_| "storage stream interrupted")? {
+            yield Frame::data(chunk);
         }
     };
 
