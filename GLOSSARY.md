@@ -16,7 +16,7 @@ Media exactly as stored, identified by a **Bucket Alias** and an object name. Re
 _Avoid_: Original, source file
 
 **Image Transformation**:
-The re-encoding of a single static **Raw** image into a **Representation** in an explicitly chosen raster format, even when the format stays the same. Width and height bound the result while preserving proportions; a static SVG can render larger than its intrinsic dimensions, but a raster image cannot be enlarged.
+The re-encoding of the first frame or page of a **Raw** image into a static **Representation** in an explicitly chosen raster format, even when the format stays the same. Width and height bound the result while preserving proportions; a static SVG can render larger than its intrinsic dimensions, but a raster image cannot be enlarged.
 
 **Delivery**:
 The choice of a **Raw** file, any requested **Image Transformation**, a **Disposition**, and an optional filename. Two **Deliveries** can present the same **Representation** differently.

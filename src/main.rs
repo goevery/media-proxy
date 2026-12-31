@@ -7,6 +7,7 @@ mod presentation;
 mod raw;
 mod server;
 mod signed_url;
+mod transformation;
 mod vips;
 
 use config::Config;

@@ -1,6 +1,7 @@
 //! Response headers derived from the Representation and requested Delivery, not GCS metadata.
 
 use crate::delivery::{DeliveryRequest, Disposition, valid_filename};
+use crate::transformation::ImageFormat;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub(crate) const PREFIX_BYTES: usize = 4096;
@@ -45,11 +46,11 @@ pub(crate) fn raw(request: &DeliveryRequest<'_>, prefix: &[u8]) -> Option<Presen
     })
 }
 
-pub(crate) fn webp(request: &DeliveryRequest<'_>) -> Presentation {
-    let filename = filename(request, Some("webp"));
+pub(crate) fn image(request: &DeliveryRequest<'_>, format: ImageFormat) -> Presentation {
+    let filename = filename(request, Some(format.extension()));
 
     Presentation {
-        content_type: "image/webp",
+        content_type: format.content_type(),
         content_disposition: content_disposition(request, true, &filename),
     }
 }
@@ -129,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn webp_replaces_derived_extensions_and_preserves_compatible_custom_names() {
+    fn transformations_replace_derived_extensions_and_preserve_compatible_custom_names() {
         for (object, expected) in [
             ("folder/photo.v2.jpeg", "photo.v2.webp"),
             ("folder/photo", "photo.webp"),
@@ -142,7 +143,7 @@ mod tests {
             );
             let request = DeliveryRequest::parse(&path).unwrap();
             assert_eq!(
-                webp(&request).content_disposition,
+                image(&request, ImageFormat::Webp).content_disposition,
                 format!(r#"inline; filename="{expected}""#)
             );
         }
@@ -151,7 +152,7 @@ mod tests {
         let path = format!("/photos/YQ/image/format:webp,disposition:attachment,filename:{name}");
         let request = DeliveryRequest::parse(&path).unwrap();
         assert_eq!(
-            webp(&request).content_disposition,
+            image(&request, ImageFormat::Webp).content_disposition,
             r#"attachment; filename="caf_.WEBP"; filename*=UTF-8''caf%C3%A9%2EWEBP"#
         );
     }

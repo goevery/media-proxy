@@ -251,51 +251,75 @@ async fn h2c_reencodes_png_and_webp_preserving_transparency_and_orientation() {
 }
 
 #[tokio::test]
-async fn animated_images_are_raw_only_even_if_the_decoder_can_read_the_first_frame() {
+async fn h2c_fits_only_the_first_frame_and_returns_a_static_webp() {
     let (server, storage) = origin().await;
     let mut sender = h2c(server, 65535).await;
-    let png = include_bytes!("../../../test/fixtures/animated.png");
     let webp = include_bytes!("../../../test/fixtures/animated.webp");
     assert_eq!(WebPDecoder::new(Cursor::new(webp)).unwrap().num_frames(), 2);
 
-    for (animated, mime) in [
-        (png.as_slice(), "image/png"),
-        (webp.as_slice(), "image/webp"),
+    // Each animation starts with a solid blue frame followed by red.
+    for input in [
+        webp.as_slice(),
+        include_bytes!("../../../test/fixtures/animated.png"),
+        include_bytes!("../../../test/fixtures/animated.gif"),
+        include_bytes!("../../../test/fixtures/animated.jxl"),
     ] {
-        let (_, response) = tokio::join!(
-            object(&storage, PATH, animated.len(), animated),
-            get(&mut sender, signed(IMAGE))
-        );
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            response.collect().await.unwrap().to_bytes(),
-            r#"{"error":"unacceptable_delivery"}"#
-        );
-
-        let (_, response) = tokio::join!(
-            object(&storage, PATH, animated.len(), animated),
-            get(&mut sender, raw())
-        );
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[CONTENT_TYPE], mime);
-        assert_eq!(response.collect().await.unwrap().to_bytes(), animated);
+        for (path, size) in [
+            (IMAGE, (16, 8)),
+            ("/photos/cGhvdG8uanBn/image/width:8,format:webp", (8, 4)),
+        ] {
+            let (_, response) = tokio::join!(
+                object(&storage, PATH, input.len(), input),
+                get(&mut sender, signed(path))
+            );
+            let pixels = decode_webp(response, size, false).await;
+            let (pixels, _) = pixels.as_chunks::<3>();
+            for pixel in pixels {
+                assert!(
+                    pixel
+                        .iter()
+                        .zip([24, 156, 232])
+                        .all(|(v, expected)| v.abs_diff(expected) <= 8),
+                    "{pixel:?}"
+                );
+            }
+        }
     }
 }
 
 #[tokio::test]
-async fn rejects_unavailable_output_formats_without_downloading_or_substituting_webp() {
+async fn raw_preserves_all_frames_and_pages() {
     let (server, storage) = origin().await;
-    for format in ["jpeg", "png", "avif"] {
-        let path = format!("/photos/cGhvdG8uanBn/image/format:{format}");
-        let response = tokio::select! {
-            response = server.handle(signed(&path), before_expiry()) => response,
-            _ = storage.accept() => panic!("unexpected storage access"),
-        };
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            bytes(response).await,
-            r#"{"error":"unacceptable_delivery"}"#
+    let mut sender = h2c(server, 65535).await;
+    for (input, mime) in [
+        (
+            include_bytes!("../../../test/fixtures/animated.png").as_slice(),
+            "image/png",
+        ),
+        (
+            include_bytes!("../../../test/fixtures/animated.webp").as_slice(),
+            "image/webp",
+        ),
+        (
+            include_bytes!("../../../test/fixtures/animated.gif").as_slice(),
+            "image/gif",
+        ),
+        (
+            include_bytes!("../../../test/fixtures/animated.avif").as_slice(),
+            "image/avif",
+        ),
+        (
+            include_bytes!("../../../test/fixtures/multiple.tiff").as_slice(),
+            "image/tiff",
+        ),
+    ] {
+        let (_, response) = tokio::join!(
+            object(&storage, PATH, input.len(), input),
+            get(&mut sender, raw())
         );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], mime);
+        assert_eq!(response.collect().await.unwrap().to_bytes(), input);
     }
 }
 

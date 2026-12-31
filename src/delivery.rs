@@ -1,9 +1,7 @@
 //! Canonical Delivery path parsing and validation.
 
+use crate::transformation::{ImageFormat, ImageTransformation, MAX_OUTPUT_DIMENSION};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-/// Applies to both requested bounds and resulting image dimensions.
-pub(crate) const MAX_OUTPUT_DIMENSION: u32 = 8_192;
 
 pub(crate) struct DeliveryRequest<'a> {
     pub(crate) alias: &'a str,
@@ -12,21 +10,6 @@ pub(crate) struct DeliveryRequest<'a> {
     pub(crate) transformation: Option<ImageTransformation>,
     pub(crate) disposition: Option<Disposition>,
     pub(crate) filename: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ImageTransformation {
-    pub(crate) width: Option<u32>,
-    pub(crate) height: Option<u32>,
-    pub(crate) format: ImageFormat,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ImageFormat {
-    Jpeg,
-    Png,
-    Webp,
-    Avif,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,19 +148,10 @@ fn validate_filename(name: &str, image: Option<&ImageTransformation>) -> Result<
         return Err(ParseError::InvalidPath);
     }
 
-    if let (Some(image), Some((_, extension))) = (image, name.rsplit_once('.')) {
-        let matches = match image.format {
-            ImageFormat::Jpeg => {
-                extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
-            }
-            ImageFormat::Png => extension.eq_ignore_ascii_case("png"),
-            ImageFormat::Webp => extension.eq_ignore_ascii_case("webp"),
-            ImageFormat::Avif => extension.eq_ignore_ascii_case("avif"),
-        };
-
-        if !matches {
-            return Err(ParseError::Unacceptable);
-        }
+    if let (Some(image), Some((_, extension))) = (image, name.rsplit_once('.'))
+        && !image.format.accepts_extension(extension)
+    {
+        return Err(ParseError::Unacceptable);
     }
 
     Ok(())

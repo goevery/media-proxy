@@ -1,7 +1,7 @@
 //! Image Transformation admission, delivery and processing limits.
 
-use crate::delivery::{ImageFormat, ImageTransformation, MAX_OUTPUT_DIMENSION};
 use crate::server::{AuthorizedDelivery, DeliveryResult, HttpError, WriteDeadline, full_body};
+use crate::transformation::MAX_OUTPUT_DIMENSION;
 use crate::{gcs, presentation, vips};
 use hyper::Response;
 use hyper::body::Bytes;
@@ -27,8 +27,8 @@ pub(crate) struct Handler {
 }
 
 // Bytes::from_owner keeps the slot until HTTP/2 drops the last slice of the output.
-struct EncodedImage {
-    webp: vips::Webp,
+struct InFlightImage {
+    output: vips::EncodedImage,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -47,12 +47,7 @@ impl Handler {
         storage: &gcs::Client,
     ) -> DeliveryResult {
         let request = delivery.request();
-        let Some(ImageTransformation {
-            format: ImageFormat::Webp,
-            width,
-            height,
-        }) = request.transformation
-        else {
+        let Some(transformation) = request.transformation else {
             return Err(HttpError::Unacceptable);
         };
 
@@ -62,19 +57,20 @@ impl Handler {
         let input = timeout_at(deadline, storage.download(&delivery, MAX_INPUT_BYTES))
             .await
             .map_err(|_| HttpError::Timeout)??;
-        if input.is_empty() {
-            return Err(HttpError::Unacceptable);
-        }
 
-        let image = encode(permit, deadline, move || transform(&input, width, height)).await?;
-        let presentation = presentation::webp(request);
+        let image = encode(permit, deadline, move || {
+            vips::transform(&input, transformation, PROCESSING_LIMITS)
+        })
+        .await?;
+
+        let presentation = presentation::image(request, transformation.format);
         let response = Response::builder()
             .extension(WriteDeadline(deadline))
-            .header(CONTENT_LENGTH, image.webp.bytes.len())
+            .header(CONTENT_LENGTH, image.output.bytes.len())
             .header(CONTENT_TYPE, presentation.content_type)
             .header(CONTENT_DISPOSITION, presentation.content_disposition)
-            .header("x-result-width", image.webp.width)
-            .header("x-result-height", image.webp.height)
+            .header("x-result-width", image.output.width)
+            .header("x-result-height", image.output.height)
             .body(full_body(Bytes::from_owner(image)))
             .map_err(|_| HttpError::Internal)?;
 
@@ -102,17 +98,17 @@ impl Handler {
     }
 }
 
-impl AsRef<[u8]> for EncodedImage {
+impl AsRef<[u8]> for InFlightImage {
     fn as_ref(&self) -> &[u8] {
-        &self.webp.bytes
+        &self.output.bytes
     }
 }
 
 async fn encode(
     permit: OwnedSemaphorePermit,
     deadline: Instant,
-    transform: impl FnOnce() -> Result<vips::Webp, vips::Error> + Send + 'static,
-) -> Result<EncodedImage, HttpError> {
+    transform: impl FnOnce() -> Result<vips::EncodedImage, vips::Error> + Send + 'static,
+) -> Result<InFlightImage, HttpError> {
     // Dropping the join handle cannot stop running native work. The worker
     // must own the permit and pass it on with the encoded bytes on success.
     let worker = spawn_blocking(move || {
@@ -121,16 +117,16 @@ async fn encode(
             return Err(HttpError::Timeout);
         }
 
-        let webp = transform().map_err(|error| match error {
+        let output = transform().map_err(|error| match error {
             vips::Error::Initialization => HttpError::Internal,
-            // Lazy decoding can also fail while writing the WebP.
+            // Lazy decoding can also fail while writing the output.
             vips::Error::InvalidImage | vips::Error::LimitExceeded | vips::Error::Processing => {
                 HttpError::Unacceptable
             }
         })?;
 
-        Ok(EncodedImage {
-            webp,
+        Ok(InFlightImage {
+            output,
             _permit: permit,
         })
     });
@@ -142,27 +138,30 @@ async fn encode(
     }
 }
 
-fn transform(
-    input: &[u8],
-    width: Option<u32>,
-    height: Option<u32>,
-) -> Result<vips::Webp, vips::Error> {
-    // Only explicit bounds request resizing. Leave omitted axes unconstrained
-    // for any eligible input, then enforce the output limit before encoding.
-    let width = width.unwrap_or(PROCESSING_LIMITS.max_input_dimension);
-    let height = height.unwrap_or(PROCESSING_LIMITS.max_input_dimension);
-
-    vips::to_webp(input, width, height, PROCESSING_LIMITS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transformation::{ImageFormat, ImageTransformation};
     use std::task::{Context, Waker};
     use tokio::sync::oneshot;
     use tokio::time::{advance, timeout};
 
     const JPEG: &[u8] = include_bytes!("../test/fixtures/oriented.jpg");
+
+    fn transform(
+        input: &[u8],
+        options: ImageTransformation,
+    ) -> Result<vips::EncodedImage, vips::Error> {
+        vips::transform(input, options, PROCESSING_LIMITS)
+    }
+
+    fn webp(width: Option<u32>, height: Option<u32>) -> ImageTransformation {
+        ImageTransformation {
+            width,
+            height,
+            format: ImageFormat::Webp,
+        }
+    }
 
     impl Handler {
         pub(crate) async fn hold_slot_for_test(&self) -> OwnedSemaphorePermit {
@@ -209,7 +208,7 @@ mod tests {
 
         let result = encode(permit, Instant::now(), move || {
             started.send(()).unwrap();
-            transform(JPEG, None, None)
+            transform(JPEG, webp(None, None))
         })
         .await;
 
@@ -227,7 +226,7 @@ mod tests {
         let mut encoding = std::pin::pin!(encode(permit, deadline, move || {
             started.send(()).unwrap();
             resume.blocking_recv().unwrap();
-            transform(JPEG, None, None)
+            transform(JPEG, webp(None, None))
         }));
 
         tokio::select! {
@@ -255,7 +254,7 @@ mod tests {
             (Some(32), Some(24), (12, 24)),
             (Some(8192), Some(8192), (48, 96)),
         ] {
-            let image = transform(JPEG, width, height).unwrap();
+            let image = transform(JPEG, webp(width, height)).unwrap();
 
             assert_eq!((image.width, image.height), expected);
             assert_eq!(&image.bytes[8..12], b"WEBP");
@@ -269,12 +268,12 @@ mod tests {
 
         for height in [None, Some(9)] {
             assert_eq!(
-                transform(wide, None, height).unwrap_err(),
+                transform(wide, webp(None, height)).unwrap_err(),
                 vips::Error::LimitExceeded
             );
         }
 
-        let image = transform(wide, Some(8192), None).unwrap();
+        let image = transform(wide, webp(Some(8192), None)).unwrap();
 
         assert_eq!((image.width, image.height), (8192, 8));
     }
@@ -289,7 +288,7 @@ mod tests {
             jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
 
             assert_eq!(
-                transform(&jpeg, Some(12), Some(24)).unwrap_err(),
+                transform(&jpeg, webp(Some(12), Some(24))).unwrap_err(),
                 vips::Error::LimitExceeded
             );
         }

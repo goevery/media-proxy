@@ -113,7 +113,7 @@ Generate `Content-Disposition` independently of storage metadata. Validate custo
 
 ## Raw delivery
 
-Stream with backpressure and bounded buffers, without a proxy-level file size or total transfer time limit. Infrastructure limits still apply. Raw delivery is independent of image processing: an animated GIF may be streamed even though it cannot be transformed.
+Stream with backpressure and bounded buffers, without a proxy-level file size or total transfer time limit. Infrastructure limits still apply. Raw delivery is independent of image processing and preserves every frame and page.
 
 | Authorized `GET` | Response |
 | --- | --- |
@@ -131,19 +131,22 @@ For `200` and `206`, provide `Accept-Ranges: bytes`, accurate `Content-Length`, 
 | Phase | Inputs added | Outputs | Required pairs |
 | --- | --- | --- | --- |
 | 1 | JPEG, PNG, WebP, AVIF | JPEG, PNG, WebP, AVIF | 16 |
-| 2 | HEIC, GIF, TIFF, JPEG XL, BMP, ICO, static SVG | Same four raster formats | 28 additional, 44 total |
+| 2 | HEIC, GIF, TIFF, JPEG XL, static SVG | Same four raster formats | 20 additional, 36 total |
 
-Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. Never fall back to Raw delivery.
+Produce one static Representation. For raster animations, use the first displayed frame on its canvas. For multipage images and collections, select page zero, even if a later page is smaller or marked as primary.
+
+Validate the container and decode the selected image with an allowed decoder. Reject malformed or unsupported inputs. Never substitute a later frame, another page or Raw delivery on failure. BMP and ICO are Raw-only, even when an ICO contains a single PNG.
 
 - **JPEG:** Require a single datastream ending at the object boundary. A thumbnail embedded in a metadata segment is not a second image.
-- **PNG:** Require valid chunk checksums and a single datastream ending at the object boundary. Reject APNG even if the decoder can display a static default image.
-- **WebP:** Require one complete RIFF container with a single lossy or lossless image bitstream. Reject animation flags and animation chunks, even for a single frame.
+- **PNG:** Require valid chunk checksums and a single datastream ending at the object boundary. For APNG, validate frame control, order and bounds. A separate default image is not the first frame.
+- **WebP:** Require one complete RIFF container with either a single image bitstream or a declared animation with framed image data.
+- **AVIF and HEIC:** Distinguish image collections from timed image sequences. Read the first frame from the image sequence, not its optional poster. Video tracks are not supported.
 
 1. Correct EXIF orientation before sizing. Fit within the requested width and/or height while preserving proportions. Never crop, pad, stretch or enlarge raster images. Without dimensions, retain the oriented raster dimensions.
 2. Normalize colors to sRGB before stripping embedded color profiles and unnecessary metadata. Preserve transparency where supported; composite onto white for JPEG.
 3. Always re-encode, even when the requested format and dimensions match the input. Ignore `Range` for transformations and do not generate transformed-image validators in Phase 1. Return the actual dimensions in `X-Result-Width` and `X-Result-Height`, without extra Raw metadata headers.
 
-Phase 2 requires revisiting decoder isolation. SVG needs at least one requested dimension and may render above its intrinsic size. Require isolated, bounded rasterization without external resources, scripts, animation or a Raw SVG fallback.
+SVG needs at least one requested dimension and may render above its intrinsic size. Check intrinsic dimensions and pixel count before fitting. Rasterize directly at the fitted size without external resources, scripts, animation or a Raw SVG fallback.
 
 ### Initial server-controlled encoding profiles
 
@@ -164,11 +167,13 @@ Phase 2 requires revisiting decoder isolation. SVG needs at least one requested 
 | Requested and resulting width or height | 8,192 px |
 | Encoded output bytes | 10 MiB |
 
+Apply the input byte limit to the whole object. Check input dimensions and pixels before resizing, including the canvas and any coded padding, not the sum of all frames or pages.
+
 There is no separate output megapixel limit. An 8,000 × 6,000 input can be converted at full resolution; a 12,000 × 4,000 input needs resizing to fit the output dimensions. Both must also meet the byte limits. Reject over-limit results before committing a success response; do not silently resize further or lower quality.
 
 ### libvips execution
 
-Local benchmarks showed that shrink-on-load and buffer ownership mattered more than binding choice. Use system libvips through a narrow C wrapper behind a safe Rust API.
+Local benchmarks showed that shrink-on-load and buffer ownership mattered more than binding choice. Rust supplies the compressed input, Image Transformation and limits through a safe API and owns the bounded output. Native C code identifies and validates the input, coordinates decoding and SVG rasterization, fits the image, converts colors and encodes with system libvips.
 
 - Initialize once before starting workers. Disable the operation cache so cached operations cannot outlive borrowed inputs.
 - Check input dimensions and pixel count before allocating a pixel canvas. The libvips 8.19 WebP loader allocates a canvas during header inspection, so use libwebp to check WebP dimensions first.
@@ -180,7 +185,9 @@ Local benchmarks showed that shrink-on-load and buffer ownership mattered more t
 
 Ship one Rust container using Tokio, Hyper response bodies and `h2` for per-stream HTTP/2 flow control. Configure Cloud Run for [end-to-end HTTP/2](https://docs.cloud.google.com/run/docs/configuring/http2). The container accepts only cleartext HTTP/2 (`h2c`), independently of the recipient’s HTTPS protocol. The PoC confirmed that this preserves `Content-Length` for streams larger than 32 MiB, which failed on Cloud Run’s HTTP/1 port.
 
-In Phase 1, bound admission with semaphores and use Tokio's `spawn_blocking` to run libvips off the asynchronous HTTP workers. The blocking pool is shared, not a process sandbox. A native decoder crash can terminate the instance.
+Bound admission with semaphores and use Tokio's `spawn_blocking` to run image processing off the asynchronous HTTP workers. All formats, including SVG, run in process. The blocking pool is shared, not a process sandbox. A native crash or excessive memory use can terminate the instance.
+
+Validate the static UTF-8 SVG subset before calling the libvips SVG memory loader. Allow only local fragment references, provide no base URI and keep librsvg's safety limits enabled. Exclude DTDs, processing instructions, text elements, embedded images and stylesheets. Feed the rendered image directly to the same encoders as raster inputs.
 
 Configure the service through environment variables. `BUCKET_ALIASES` and `SIGNING_KEYS` each require a nonempty list of comma-separated `key:value` pairs, without duplicate keys, whitespace or a trailing comma. Validate the public hostname, Bucket Alias mappings, named keys, encoding profiles and limits at startup. Fail startup on malformed configuration, invalid keys or inconsistent limits. Changes require restart or redeployment, not a management API or hot reload.
 
@@ -271,9 +278,9 @@ Verify each behavior independently. If the deployment cannot support independent
 
 - Publish runnable Signing Application examples and interoperability vectors. Test canonical paths, distinct object names, full and prefix scope, expired and tampered URLs, and denial before Delivery parsing or storage access.
 - Exercise the HTTP contract for Raw and transformed Deliveries, including presentation, ranges, validators, generation changes, streaming interruptions, backpressure, deadlines, queue saturation and log privacy.
-- Test the distributable container against every input/output pair for the supported phase. Missing codecs fail verification rather than skipping tests. Include malformed, animated, multi-image and over-limit inputs.
+- Test the distributable container against every input/output pair for the supported phase. Missing codecs fail verification rather than skipping tests. Use distinct frames and pages to verify the selected pixels and static output. Include malformed and over-limit inputs.
 - Assert format, dimensions, orientation, transparency, metadata removal and relevant headers. Compare decoded images against references with appropriate visual tolerances, not byte equality across codec upgrades. Benchmark quality, size, latency, memory and burst behavior before finalizing production defaults.
 
 ## Out of scope
 
-Other storage providers or CDNs, arbitrary remote URL fetching, uploads and storage management, application sessions or custom authorization, signed cookies, a signing endpoint, language-specific SDKs, persistent state, `HEAD`, `/info`, automatic format negotiation, animated transformations, PDF rendering or sanitization, and an application cache-invalidation API.
+Other storage providers or CDNs, arbitrary remote URL fetching, uploads and storage management, application sessions or custom authorization, signed cookies, a signing endpoint, language-specific SDKs, persistent state, `HEAD`, `/info`, automatic format negotiation, animated or multipage output, frame or page selectors, PDF rendering or sanitization, and an application cache-invalidation API.

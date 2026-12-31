@@ -6,13 +6,19 @@ behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
 > **In development.** Signed requests can stream full or partial Raw files from
-> Google Cloud Storage or re-encode a static JPEG, PNG or WebP as WebP.
-> Other image format combinations are planned.
+> Google Cloud Storage or transform an image into a static JPEG, PNG, WebP or AVIF.
 
 ## Run locally
 
-Install Rust 1.93+, a C compiler, `pkg-config`, and the development packages for
-libvips 8.19+ and libwebp. libvips needs JPEG, PNG, WebP and ICC support.
+On Linux, install Rust 1.93+, a C compiler, `pkg-config`, and the development
+packages for libvips 8.19+, libwebp 1.0+, libheif 1.22+, libjxl 0.7+,
+libxml2 2.13+ and zlib 1.2.9+. libvips needs ICC, JPEG, PNG, WebP, HEIF,
+GIF, TIFF, JPEG XL and SVG (librsvg) support. Install libheif plugins for AV1
+encoding and for decoding AV1 and HEVC images and sequences (e.g. dav1d and
+libde265 1.1.3+). Startup checks the required codecs
+before listening. `cargo test --locked` also needs the dav1d 1.3+ development
+package.
+
 Use this public test key **only for local testing**. Never use it with a bucket
 containing private files.
 
@@ -73,7 +79,7 @@ opens its socket only after initialization and has no health endpoints.
 | --- | --- | --- |
 | `GET /{alias}/{object}/raw` | File exactly as stored | `200`, `206` or `304` |
 | `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `200`, `206` or `304` |
-| `GET /{alias}/{object}/image/{options}` | JPEG, PNG or WebP re-encoded as WebP, optionally resized | `200` |
+| `GET /{alias}/{object}/image/{options}` | Static image re-encoded in the requested format, optionally resized | `200` |
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
 valid signature, even malformed or unknown paths return `403`.
@@ -97,19 +103,38 @@ unrecognized content uses `application/octet-stream`. Force a download with
 `disposition:attachment`. Explicit `disposition:inline` requires an eligible type.
 Type detection does not validate or sanitize files.
 
-Image Transformations currently require a single static JPEG, PNG or WebP and
-`format:webp`. The proxy always re-encodes the image as lossy WebP, even for
-WebP inputs without resizing. Embedded JPEG thumbnails are allowed. Animated
-PNG (APNG) and WebP files, invalid PNG checksums and trailing data return `422`.
+### Image Transformations
 
-The proxy corrects EXIF orientation, fits within the requested bounds without
-cropping or enlarging, preserves transparency and strips metadata. Responses include
-`Content-Type: image/webp` and `Content-Length`. `X-Result-Width` and
-`X-Result-Height` report the actual dimensions in pixels. The default is inline
-with a `.webp` filename. The proxy ignores ranges and conditional headers and
-never substitutes the Raw file.
+Transform JPEG, PNG, WebP, AVIF, HEIC, GIF, TIFF, JPEG XL or static SVG into
+any of the four formats below. For animations and multipage images, `/image`
+uses only the first frame or page. The result is always a re-encoded static
+image, even when the format and dimensions stay the same. Use `/raw` to keep
+all frames or pages. BMP and ICO are Raw-only and return `422` on `/image`.
 
-Inputs are limited to 32 MiB, 50 million pixels and 16,384 pixels per side.
+| `format` | `Content-Type` | Default extension | Encoding |
+| --- | --- | --- | --- |
+| `jpeg` | `image/jpeg` | `.jpg` | Quality 80; transparency composited over white |
+| `png` | `image/png` | `.png` | Lossless, compression level 6 |
+| `webp` | `image/webp` | `.webp` | Lossy, quality 79 |
+| `avif` | `image/avif` | `.avif` | Lossy, quality 63 |
+
+The proxy corrects orientation before fitting the image within the requested
+bounds. It preserves proportions, never crops or enlarges raster images,
+converts colors to sRGB, strips metadata and preserves alpha except for JPEG.
+Grayscale images can stay single-channel with the sRGB tone curve.
+Responses default to inline display and include `Content-Length`, `X-Result-Width`
+and `X-Result-Height` (actual pixels). Ranges and conditional headers are ignored.
+A failed transformation never returns the Raw file.
+
+For SVG, supply `width` or `height` in the URL. The proxy rasterizes SVG
+in process at the fitted size, which can exceed its intrinsic size. Use static
+UTF-8 artwork with pixel dimensions or a `viewBox`. Shapes, paths, groups,
+gradients, masks, patterns and local fragment references are supported. Text,
+embedded images, stylesheets, scripts, animation and external resources are
+rejected.
+
+The entire input must fit in 32 MiB. The input canvas or page is limited to
+50 million pixels and 16,384 pixels per side, before resizing.
 Results are limited to 10 MiB and 8,192 pixels per side. If a result would
 exceed a limit, the proxy returns `422` instead of silently resizing it further.
 
@@ -169,13 +194,14 @@ options. Write dimensions in decimal without leading zeros.
 | --- | --- | --- |
 | `width` | Image | Maximum width in pixels, 1–8192 |
 | `height` | Image | Maximum height in pixels, 1–8192 |
-| `format` | Image | Required: `webp`. Planned: `jpeg`, `png`, `avif` (currently `422`). |
+| `format` | Image | Required: `jpeg`, `png`, `webp` or `avif` |
 | `disposition` | Both | `inline` or `attachment` |
 | `filename` | Both | Complete filename encoded like the object name |
 
 Custom filenames must not contain path separators or control characters. For
-transformed images, any extension must match the output format. If there is no
-extension, the proxy adds `.webp`.
+transformed images, any extension must match the output format (both `.jpg` and
+`.jpeg` are accepted for JPEG). If there is no extension, the proxy adds the
+format’s default extension.
 
 ### Signed URLs
 

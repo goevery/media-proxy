@@ -5,15 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Writes are synchronous and serialized. Return false to abort the encode.
-// Neither the input nor this destination is retained after the call.
-typedef struct {
-    void *context;
-    bool (*write)(void *context, const uint8_t *data, size_t length);
-    uint32_t width;
-    uint32_t height;
-} MediaOutput;
-
 enum {
     MEDIA_OK = 0,
     MEDIA_INVALID_IMAGE = 1,
@@ -21,10 +12,34 @@ enum {
     MEDIA_FAILED = 3,
 };
 
+enum {
+    MEDIA_JPEG = 1,
+    MEDIA_PNG = 2,
+    MEDIA_WEBP = 3,
+    MEDIA_AVIF = 4,
+};
+
+typedef struct {
+    int format;
+    uint32_t width;  // Zero means no requested bound on this axis.
+    uint32_t height;
+    uint32_t max_input_dimension;
+    uint64_t max_input_pixels;
+    uint32_t max_output_dimension;
+} MediaOptions;
+
+// Writes are synchronous and serialized. Return false to abort the encode.
+typedef struct {
+    void *context;
+    bool (*write)(void *context, const uint8_t *data, size_t length);
+    uint32_t width;
+    uint32_t height;
+} MediaOutput;
+
 int media_init(void);
-int media_to_webp(const uint8_t *input, size_t length,
-                  uint32_t max_width, uint32_t max_height,
-                  uint32_t max_input_dimension, uint64_t max_input_pixels,
-                  uint32_t max_output_dimension, MediaOutput *output);
+
+// All arguments, including the compressed input, are borrowed for this call only.
+int media_transform(const uint8_t *data, size_t length,
+                    const MediaOptions *options, MediaOutput *output);
 
 #endif

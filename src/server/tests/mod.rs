@@ -9,6 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 mod auth;
+mod conversions;
 mod image;
 mod ranges;
 mod raw;
