@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pull-request:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify without registry access
+        run: bash .github/verify.sh
+
+  main:
+    if: github.event_name == 'push' && github.repository == 'goevery/media-proxy' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: build
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: every-oss
+          workload_identity_provider: projects/673681396126/locations/global/workloadIdentityPools/continuous-integration/providers/delivery
+          service_account: media-proxy-builder@every-oss.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Restore and update dependency layers only
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CACHE: us-docker.pkg.dev/every-oss/media-proxy-cache/build
+        run: |
+          set -euo pipefail
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/buildah-auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$ACCESS_TOKEN" | buildah login -u oauth2accesstoken --password-stdin us-docker.pkg.dev
+          unset ACCESS_TOKEN
+          buildah build --layers --target ci-dependencies --cache-from "$CACHE" --cache-to "$CACHE" .
+      - name: Verify using local layers
+        run: bash .github/verify.sh

@@ -42,6 +42,36 @@ Expect `HTTP/2 422` and `{"error":"unacceptable_delivery"}`. Remove the query st
 and expect `403` instead. The signature covers the public **HTTPS** URL, not
 the local address. Recipients connect to the load balancer over HTTPS.
 
+## Build for Cloud Run
+
+Use Buildah on an AVX2-capable Linux amd64 host. The `verify` target checks
+formatting and Clippy, then runs the Cargo tests, including the codec matrix,
+in the non-root Distroless runtime. The default target builds only the service.
+
+```sh
+buildah build --layers --target verify .
+buildah build --layers -t media-proxy .
+```
+
+To run the same checks as CI, including h2c and shutdown smoke tests, use
+`bash .github/verify.sh` with Buildah, Podman and HTTP/2-enabled curl. No Google
+Cloud credentials are needed. CI does not publish release images.
+
+The image listens on `0.0.0.0:8080`. On Cloud Run, set the container port to
+`8080`, name it `h2c`, and use the default TCP startup probe. Supply `PUBLIC_HOST`,
+`SIGNING_KEYS` and `BUCKET_ALIASES` at runtime. The server opens its socket only
+after initialization and has no health endpoints. On `SIGTERM`, it stops
+accepting connections and gives in-flight HTTP/2 streams up to 9 seconds to
+finish. Longer transfers may be interrupted.
+
+To try the curl example above against the image, export the three local test
+variables from the `cargo run` example and run:
+
+```sh
+podman run --rm --read-only -p 127.0.0.1:8787:8080 \
+  -e PUBLIC_HOST -e SIGNING_KEYS -e BUCKET_ALIASES localhost/media-proxy
+```
+
 ## Configuration
 
 The server validates these environment variables before listening. Restart it to
@@ -68,10 +98,6 @@ For local storage reads, run `gcloud auth application-default login` or set
 `GOOGLE_APPLICATION_CREDENTIALS` to a valid ADC file. On Cloud Run, use the
 attached service account. The runtime identity needs `storage.objects.get` on
 the configured objects. Startup doesn’t fetch a token or check bucket permissions.
-
-On Cloud Run, name the container port `h2c` and bind to `0.0.0.0` on that port
-(e.g. `LISTEN_ADDR=0.0.0.0:8080`). Use the default TCP startup probe. The server
-opens its socket only after initialization and has no health endpoints.
 
 ## HTTP API
 

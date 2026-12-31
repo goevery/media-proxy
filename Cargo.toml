@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
 [dependencies]
 async-stream = "0.3"
 base64 = "0.23"

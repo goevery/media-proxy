@@ -36,6 +36,8 @@ Keep tests beside the code they exercise. Reserve `test/` for shared fixtures an
 
 Check code changes with rustfmt, Clippy, and Cargo tests. Verify release builds after native or build changes. Test Image Transformations with real codecs and compare decoded results. Follow the release criteria in `spec.md`.
 
+For container or CI changes, run `bash .github/verify.sh` with Buildah and Podman. Keep pull requests credential-free. Only trusted pushes to `main` may access the private registry cache, and only dependency stages belong there.
+
 Keep routine tests offline. Obtain explicit user approval before testing against live cloud services, then capture reproducible findings in regression tests.
 
 Before implementing media delivery, complete the infrastructure proof of concept in `spec.md`. Manage all PoC infrastructure changes through Terraform in `every-media-proxy-poc`. On any failure, stop and report it without attempting a workaround.
