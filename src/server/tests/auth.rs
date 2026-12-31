@@ -177,7 +177,7 @@ async fn rejects_http1_instead_of_negotiating_a_fallback() {
 
     assert!(
         server("http://127.0.0.1:0")
-            .serve_connection(stream, before_expiry)
+            .serve_connection(stream, before_expiry, std::future::pending::<()>())
             .await
             .is_err()
     );

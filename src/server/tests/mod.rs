@@ -13,6 +13,7 @@ mod conversions;
 mod image;
 mod ranges;
 mod raw;
+mod shutdown;
 
 const EXPIRES: u64 = 4_102_444_800;
 const RAW: &str = "http://media.example.com/photos/cGhvdG8uanBn/raw";
@@ -77,7 +78,7 @@ fn raw() -> Request<()> {
 
 async fn h2c(server: Arc<Server>, window: u32) -> client::SendRequest<String> {
     let (client, stream) = tokio::io::duplex(65536);
-    tokio::spawn(server.serve_connection(stream, before_expiry));
+    tokio::spawn(server.serve_connection(stream, before_expiry, std::future::pending::<()>()));
     let (sender, connection) = client::Builder::new(TokioExecutor::new())
         .initial_stream_window_size(window)
         .handshake(TokioIo::new(client))

@@ -232,6 +232,8 @@ For errors detected before sending headers, return a small JSON body with a stab
 
 Validate configuration and initialize libvips before binding the listening socket. Exit on failure. Use Cloud Run’s [TCP startup probe](https://docs.cloud.google.com/run/docs/configuring/healthchecks) without separate liveness or readiness probes. The proxy exposes no health endpoints.
 
+Register the `SIGTERM` handler before listening. On `SIGTERM`, close the listener, abandon incomplete handshakes and initiate graceful HTTP/2 shutdown (`GOAWAY`). Allow up to 9 seconds total for in-flight streams to finish, leaving 1 second for process exit within [Cloud Run’s shutdown window](https://docs.cloud.google.com/run/docs/container-contract#instance-shutdown). Stalled streams and blocking image work must not delay exit beyond that window.
+
 Emit one [Google Cloud structured log](https://docs.cloud.google.com/logging/docs/structured-logging.md.txt) JSON object per line to stdout. Use `severity`, `message`, safe `httpRequest` fields and `logging.googleapis.com/trace` when available. Omit `httpRequest.requestUrl`. Include operation, timings, sizes and output format as applicable. Never log Signed URLs, query strings, object names, filenames or credentials, including in errors.
 
 ## Caching and deployment

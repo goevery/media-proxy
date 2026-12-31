@@ -18,7 +18,11 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    runtime::Runtime,
+    signal::unix::{SignalKind, signal},
+};
 
 const MAX_RAW_STREAMS: usize = 64;
 const MAX_ACTIVE_TRANSFORMATIONS: usize = 2;
@@ -35,10 +39,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "failed to initialize Google Cloud credentials")?;
     let storage = gcs::Client::new(credentials)?;
 
-    serve(config, storage)
+    let runtime = Runtime::new()?;
+    let result = runtime.block_on(serve(config, storage));
+
+    // Runtime::drop would wait indefinitely for uncancellable native image work.
+    runtime.shutdown_background();
+
+    result
 }
 
-#[tokio::main]
 async fn serve(config: Config, storage: gcs::Client) -> Result<(), Box<dyn Error>> {
     let raw = raw::Handler::new(MAX_RAW_STREAMS);
     let image = image::Handler::new(
@@ -53,6 +62,8 @@ async fn serve(config: Config, storage: gcs::Client) -> Result<(), Box<dyn Error
         raw,
         image,
     ));
+
+    let mut terminate = signal(SignalKind::terminate())?;
     let listener = TcpListener::bind(config.listen_addr).await?;
 
     println!(
@@ -60,18 +71,9 @@ async fn serve(config: Config, storage: gcs::Client) -> Result<(), Box<dyn Error
         listener.local_addr()?
     );
 
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let server = Arc::clone(&server);
+    server
+        .serve(listener, SystemTime::now, terminate.recv())
+        .await?;
 
-        tokio::spawn(async move {
-            if server
-                .serve_connection(stream, SystemTime::now)
-                .await
-                .is_err()
-            {
-                println!(r#"{{"severity":"WARNING","message":"HTTP connection failed"}}"#);
-            }
-        });
-    }
+    Ok(())
 }

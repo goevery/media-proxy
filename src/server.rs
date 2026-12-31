@@ -16,8 +16,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::{Instant, sleep_until};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep_until, timeout};
 
+// Leave one second of Cloud Run's ten-second shutdown window for process exit.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(9);
 const WRITE_INACTIVITY: Duration = Duration::from_secs(30);
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, &'static str>;
@@ -81,27 +85,83 @@ impl Server {
         }
     }
 
-    pub(crate) async fn serve_connection(
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        now: fn() -> SystemTime,
+        terminate: impl Future,
+    ) -> Result<(), &'static str> {
+        // Each connection holds one receiver until it finishes draining.
+        let (shutdown, _) = watch::channel(());
+        tokio::pin!(terminate);
+
+        loop {
+            let (stream, _) = tokio::select! {
+                biased;
+                _ = &mut terminate => break,
+                accepted = listener.accept() => accepted.map_err(|_| "failed to accept TCP connection")?,
+            };
+
+            let server = Arc::clone(&self);
+            let mut stop = shutdown.subscribe();
+            tokio::spawn(async move {
+                if server
+                    .serve_connection(stream, now, stop.changed())
+                    .await
+                    .is_err()
+                {
+                    println!(r#"{{"severity":"WARNING","message":"HTTP connection failed"}}"#);
+                }
+            });
+        }
+
+        drop(listener);
+        shutdown.send_replace(());
+        let _ = timeout(DRAIN_TIMEOUT, shutdown.closed()).await;
+
+        Ok(())
+    }
+
+    async fn serve_connection(
         self: Arc<Self>,
         stream: impl AsyncRead + AsyncWrite + Unpin,
         now: impl Fn() -> SystemTime,
+        shutdown: impl Future,
     ) -> Result<(), h2::Error> {
         // Drive h2 directly: Hyper stops polling the body when the peer's
         // window closes, so a timer inside the body cannot cancel a stalled write.
-        let mut connection = h2::server::Builder::new()
+        let handshake = h2::server::Builder::new()
             .max_concurrent_streams(200)
             .max_header_list_size(16 * 1024)
             .initial_connection_window_size(1024 * 1024)
             .initial_window_size(1024 * 1024)
-            .handshake(stream)
-            .await?;
+            .handshake(stream);
+        tokio::pin!(shutdown);
+        let mut connection = tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            connection = handshake => connection?,
+        };
 
-        while let Some(incoming) = connection.accept().await {
+        // Keep driving h2 after GOAWAY so in-flight streams can finish.
+        let mut draining = false;
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                _ = &mut shutdown, if !draining => {
+                    connection.graceful_shutdown();
+                    draining = true;
+                    continue;
+                }
+                incoming = connection.accept() => incoming,
+            };
+            let Some(incoming) = incoming else {
+                return Ok(());
+            };
+
             let (request, reply) = incoming?;
             tokio::spawn(Arc::clone(&self).serve_stream(request, reply, now()));
         }
-
-        Ok(())
     }
 
     async fn serve_stream(
