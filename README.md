@@ -53,9 +53,9 @@ buildah build --layers --target verify .
 buildah build --layers -t media-proxy .
 ```
 
-To run the same checks as CI, including h2c and shutdown smoke tests, use
-`bash .github/verify.sh` with Buildah, Podman and HTTP/2-enabled curl. No Google
-Cloud credentials are needed. CI does not publish release images.
+CI also checks that the production image rejects unsigned requests over h2c
+and exits cleanly on `SIGTERM`. These checks need no Google Cloud credentials.
+CI does not publish release images.
 
 The image listens on `0.0.0.0:8080`. On Cloud Run, set the container port to
 `8080`, name it `h2c`, and use the default TCP startup probe. Supply `PUBLIC_HOST`,

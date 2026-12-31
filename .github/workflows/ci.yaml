@@ -19,11 +19,46 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify without registry access
-        run: bash .github/verify.sh
+
+      - &verify
+        name: Build and verify
+        run: |
+          buildah build --layers --target verify .
+          buildah build --layers -t localhost/media-proxy:ci .
+
+      - &smoke
+        name: Check h2c and SIGTERM in the production image
+        run: |
+          set -euo pipefail
+          container=$(podman run --detach --read-only --cap-drop=all \
+            -p 127.0.0.1::8080 \
+            -e PUBLIC_HOST=media.example.com \
+            -e SIGNING_KEYS=test:AAECAwQFBgcICQoLDA0ODw== \
+            -e BUCKET_ALIASES=photos:example-private-photos \
+            localhost/media-proxy:ci)
+          trap 'podman rm -f -t 0 "$container" >/dev/null' EXIT
+
+          # An unsigned request must fail before contacting storage.
+          address=$(podman port "$container" 8080/tcp)
+          response=$(curl --silent --show-error --http2-prior-knowledge \
+            --retry 3 --retry-connrefused --max-time 5 \
+            --header 'Host: media.example.com' --output /dev/null --write-out '%{http_version} %{http_code}' \
+            "http://$address/photos/cGhvdG8uanBn/raw")
+          if [[ "$response" != '2 403' ]]; then
+            echo "Expected HTTP/2 403, got $response" >&2
+            exit 1
+          fi
+
+          podman kill --signal TERM "$container" >/dev/null
+          status=$(timeout 10s podman wait "$container")
+          if [[ "$status" != 0 ]]; then
+            echo "Expected a clean SIGTERM exit, got $status" >&2
+            exit 1
+          fi
 
   main:
     if: github.event_name == 'push' && github.repository == 'goevery/media-proxy' && github.ref == 'refs/heads/main'
@@ -33,9 +68,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - id: auth
         uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
@@ -56,5 +89,5 @@ jobs:
           printf '%s' "$ACCESS_TOKEN" | buildah login -u oauth2accesstoken --password-stdin us-docker.pkg.dev
           unset ACCESS_TOKEN
           buildah build --layers --target ci-dependencies --cache-from "$CACHE" --cache-to "$CACHE" .
-      - name: Verify using local layers
-        run: bash .github/verify.sh
+      - *verify
+      - *smoke
