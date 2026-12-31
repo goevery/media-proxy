@@ -14,6 +14,31 @@ async fn assert_overloaded(response: Response<Body>) {
     assert_eq!(bytes(response).await, r#"{"error":"overloaded"}"#);
 }
 
+async fn decode_webp(response: Response<Incoming>, dimensions: (u32, u32), alpha: bool) -> Vec<u8> {
+    assert_eq!(response.status(), StatusCode::OK);
+    let (head, body) = response.into_parts();
+    let data = body.collect().await.unwrap().to_bytes();
+    let (width, height) = dimensions;
+    assert_eq!(head.headers[CONTENT_TYPE], "image/webp");
+    assert_eq!(head.headers[CONTENT_LENGTH], data.len().to_string());
+    assert_eq!(head.headers["x-result-width"], width.to_string());
+    assert_eq!(head.headers["x-result-height"], height.to_string());
+
+    let mut decoder = WebPDecoder::new(Cursor::new(data)).unwrap();
+    assert_eq!(decoder.dimensions(), dimensions);
+    assert!(decoder.is_lossy());
+    assert!(!decoder.is_animated());
+    assert_eq!(decoder.has_alpha(), alpha);
+    assert!(decoder.exif_metadata().unwrap().is_none());
+    assert!(decoder.icc_profile().unwrap().is_none());
+    assert!(decoder.xmp_metadata().unwrap().is_none());
+
+    let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    decoder.read_image(&mut pixels).unwrap();
+
+    pixels
+}
+
 #[tokio::test(start_paused = true)]
 async fn rejects_excess_requests_immediately_and_expires_waiters_after_ten_seconds() {
     let (server, storage) = origin().await;
@@ -131,34 +156,18 @@ async fn h2c_serves_the_oriented_webp_with_its_actual_dimensions_and_length() {
         object(&storage, PATH, progressive.len(), progressive),
         get(&mut sender, request)
     );
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let (head, body) = response.into_parts();
-    let data = body.collect().await.unwrap().to_bytes();
-    assert_eq!(head.headers[CONTENT_LENGTH], data.len().to_string());
-    assert_eq!(head.headers[CONTENT_TYPE], "image/webp");
+    let headers = response.headers();
     assert_eq!(
-        head.headers[CONTENT_DISPOSITION],
+        headers[CONTENT_DISPOSITION],
         r#"inline; filename="photo.webp""#
     );
-    assert_eq!(head.headers["x-result-width"], "24");
-    assert_eq!(head.headers["x-result-height"], "48");
-    assert_eq!(head.headers[CACHE_CONTROL], "private, no-store");
-    assert_eq!(head.headers[VARY], "Origin");
-    assert_eq!(head.headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
-
-    let mut decoder = WebPDecoder::new(Cursor::new(data)).unwrap();
-    assert_eq!(decoder.dimensions(), (24, 48));
-    assert!(!decoder.is_animated());
-    assert!(!decoder.has_alpha());
-    assert!(decoder.exif_metadata().unwrap().is_none());
-    assert!(decoder.icc_profile().unwrap().is_none());
-    assert!(decoder.xmp_metadata().unwrap().is_none());
+    assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+    assert_eq!(headers[VARY], "Origin");
+    assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
 
     // EXIF orientation 6 puts blue on the left and red on the right. Compare
     // with the decoded JPEG away from the color boundary, allowing lossy drift.
-    let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
-    decoder.read_image(&mut pixels).unwrap();
+    let pixels = decode_webp(response, (24, 48), false).await;
     let (pixels, _) = pixels.as_chunks::<3>();
     let (rows, _) = pixels.as_chunks::<24>();
     for row in rows {
@@ -170,6 +179,106 @@ async fn h2c_serves_the_oriented_webp_with_its_actual_dimensions_and_length() {
                 "{rgb:?} vs {reference:?}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn h2c_reencodes_png_and_webp_preserving_transparency_and_orientation() {
+    let (server, storage) = origin().await;
+    let mut sender = h2c(server, 65535).await;
+
+    // The WebPs encode the same three bands as the PNGs. EXIF orientation 6
+    // turns the bands horizontal in the indexed PNG and the lossy WebP.
+    let rgba = include_bytes!("../../../test/fixtures/alpha.png");
+    let palette = include_bytes!("../../../test/fixtures/palette.png");
+    let lossless = include_bytes!("../../../test/fixtures/alpha.webp");
+    let oriented = include_bytes!("../../../test/fixtures/oriented.webp");
+
+    // Even without resizing, the lossless WebP must become a lossy WebP.
+    let mut source = WebPDecoder::new(Cursor::new(lossless)).unwrap();
+    assert!(!source.is_lossy());
+    assert_eq!(source.dimensions(), (96, 48));
+
+    for (input, path, dimensions, samples) in [
+        (
+            rgba.as_slice(),
+            "/photos/cGhvdG8uanBn/image/width:48,format:webp",
+            (48, 24),
+            [(8, 12), (24, 12), (40, 12)],
+        ),
+        (
+            palette.as_slice(),
+            IMAGE,
+            (16, 48),
+            [(8, 8), (8, 24), (8, 40)],
+        ),
+        (
+            lossless.as_slice(),
+            IMAGE,
+            (96, 48),
+            [(16, 24), (48, 24), (80, 24)],
+        ),
+        (
+            oriented.as_slice(),
+            "/photos/cGhvdG8uanBn/image/width:12,format:webp",
+            (12, 36),
+            [(6, 6), (6, 18), (6, 30)],
+        ),
+    ] {
+        // Neither the .jpg name nor the storage Content-Type selects the decoder.
+        let (_, response) = tokio::join!(
+            object(&storage, PATH, input.len(), input),
+            get(&mut sender, signed(path))
+        );
+        let pixels = decode_webp(response, dimensions, true).await;
+        let (pixels, _) = pixels.as_chunks::<4>();
+        let (width, _) = dimensions;
+        let [opaque, translucent, transparent] =
+            samples.map(|(x, y)| pixels[y * width as usize + x]);
+        assert_eq!(opaque[3], 255);
+        assert!(translucent[3].abs_diff(128) <= 1);
+        assert_eq!(transparent[3], 0);
+        for (pixel, reference) in [(opaque, [24, 156, 232]), (translucent, [225, 68, 40])] {
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.abs_diff(b) <= 20),
+                "{pixel:?} vs {reference:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn animated_images_are_raw_only_even_if_the_decoder_can_read_the_first_frame() {
+    let (server, storage) = origin().await;
+    let mut sender = h2c(server, 65535).await;
+    let png = include_bytes!("../../../test/fixtures/animated.png");
+    let webp = include_bytes!("../../../test/fixtures/animated.webp");
+    assert_eq!(WebPDecoder::new(Cursor::new(webp)).unwrap().num_frames(), 2);
+
+    for (animated, mime) in [
+        (png.as_slice(), "image/png"),
+        (webp.as_slice(), "image/webp"),
+    ] {
+        let (_, response) = tokio::join!(
+            object(&storage, PATH, animated.len(), animated),
+            get(&mut sender, signed(IMAGE))
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response.collect().await.unwrap().to_bytes(),
+            r#"{"error":"unacceptable_delivery"}"#
+        );
+
+        let (_, response) = tokio::join!(
+            object(&storage, PATH, animated.len(), animated),
+            get(&mut sender, raw())
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], mime);
+        assert_eq!(response.collect().await.unwrap().to_bytes(), animated);
     }
 }
 
@@ -196,11 +305,19 @@ async fn rejects_invalid_images_and_oversized_results_without_returning_raw() {
     let wide = include_bytes!("../../../test/fixtures/wide.jpg");
     let multiple = [JPEG, JPEG].concat();
     let truncated_scan = [&JPEG[..JPEG.len() - 20], b"\xff\xd9"].concat();
+
+    // Advertise one more row than the PNG contains, with a valid IHDR checksum.
+    let mut missing_row = include_bytes!("../../../test/fixtures/alpha.png").to_vec();
+    missing_row[20..24].copy_from_slice(&49_u32.to_be_bytes());
+    let crc = crc32fast::hash(&missing_row[12..29]);
+    missing_row[29..33].copy_from_slice(&crc.to_be_bytes());
+
     for data in [
-        b"not a JPEG".as_slice(),
+        b"not an image".as_slice(),
         &JPEG[..128],
         &truncated_scan,
         &multiple,
+        &missing_row,
         wide,
     ] {
         let (_, response) = tokio::join!(
@@ -277,11 +394,7 @@ async fn accepts_the_full_input_limit_and_ignores_range_and_raw_validators() {
     assert!(!response.headers().contains_key(CONTENT_RANGE));
     assert!(!response.headers().contains_key(ETAG));
     assert!(!response.headers().contains_key(LAST_MODIFIED));
-    let data = response.collect().await.unwrap().to_bytes();
-    assert_eq!(
-        WebPDecoder::new(Cursor::new(data)).unwrap().dimensions(),
-        (48, 96)
-    );
+    decode_webp(response, (48, 96), false).await;
 }
 
 #[tokio::test]

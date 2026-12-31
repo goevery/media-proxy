@@ -133,7 +133,11 @@ For `200` and `206`, provide `Accept-Ranges: bytes`, accurate `Content-Length`, 
 | 1 | JPEG, PNG, WebP, AVIF | JPEG, PNG, WebP, AVIF | 16 |
 | 2 | HEIC, GIF, TIFF, JPEG XL, BMP, ICO, static SVG | Same four raster formats | 28 additional, 44 total |
 
-Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. For JPEG, require a single datastream ending at the object boundary; a thumbnail embedded in a metadata segment is not a second image. Never fall back to Raw delivery.
+Only transform one static image. Validate with an allowed decoder and explicitly reject animation, multiple frames or pages, malformed input and unsupported formats. Loading the first frame is not evidence of a static image. Never fall back to Raw delivery.
+
+- **JPEG:** Require a single datastream ending at the object boundary. A thumbnail embedded in a metadata segment is not a second image.
+- **PNG:** Require valid chunk checksums and a single datastream ending at the object boundary. Reject APNG even if the decoder can display a static default image.
+- **WebP:** Require one complete RIFF container with a single lossy or lossless image bitstream. Reject animation flags and animation chunks, even for a single frame.
 
 1. Correct EXIF orientation before sizing. Fit within the requested width and/or height while preserving proportions. Never crop, pad, stretch or enlarge raster images. Without dimensions, retain the oriented raster dimensions.
 2. Normalize colors to sRGB before stripping embedded color profiles and unnecessary metadata. Preserve transparency where supported; composite onto white for JPEG.
@@ -167,7 +171,8 @@ There is no separate output megapixel limit. An 8,000 × 6,000 input can be conv
 Local benchmarks showed that shrink-on-load and buffer ownership mattered more than binding choice. Use system libvips through a narrow C wrapper behind a safe Rust API.
 
 - Initialize once before starting workers. Disable the operation cache so cached operations cannot outlive borrowed inputs.
-- Check input dimensions and pixel count before resizing. Borrow the compressed input through lazy evaluation, keep decoded pixels native, and shrink on load when the decoder supports it.
+- Check input dimensions and pixel count before allocating a pixel canvas. The libvips 8.19 WebP loader allocates a canvas during header inspection, so use libwebp to check WebP dimensions first.
+- Borrow the compressed input through lazy evaluation, keep decoded pixels native, and shrink on load when the decoder supports it.
 - Encode into a bounded target that rejects writes beyond the output limit. Hand the completed buffers to HTTP without another full-buffer copy.
 - Measure peak memory and thread counts under deployment limits. WebP can buffer the full output internally, and AVIF decoders can spawn threads independently of libvips concurrency.
 

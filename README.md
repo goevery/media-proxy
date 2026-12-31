@@ -6,14 +6,15 @@ behind a global external Application Load Balancer with a serverless network
 endpoint group (NEG).
 
 > **In development.** Signed requests can stream full or partial Raw files from
-> Google Cloud Storage or transform a JPEG into a WebP image. Other image format
-> combinations are planned.
+> Google Cloud Storage or re-encode a static JPEG, PNG or WebP as WebP.
+> Other image format combinations are planned.
 
 ## Run locally
 
-Install Rust 1.93+, a C compiler, `pkg-config`, and libvips 8.19+ with development
-headers and JPEG, WebP, and ICC support. Use this public test key **only for
-local testing**. Never use it with a bucket containing private files.
+Install Rust 1.93+, a C compiler, `pkg-config`, and the development packages for
+libvips 8.19+ and libwebp. libvips needs JPEG, PNG, WebP and ICC support.
+Use this public test key **only for local testing**. Never use it with a bucket
+containing private files.
 
 ```sh
 PUBLIC_HOST=media.example.com \
@@ -72,7 +73,7 @@ opens its socket only after initialization and has no health endpoints.
 | --- | --- | --- |
 | `GET /{alias}/{object}/raw` | File exactly as stored | `200`, `206` or `304` |
 | `GET /{alias}/{object}/raw/{options}` | Raw file with display or download options | `200`, `206` or `304` |
-| `GET /{alias}/{object}/image/{options}` | JPEG converted to WebP, optionally resized | `200` |
+| `GET /{alias}/{object}/image/{options}` | JPEG, PNG or WebP re-encoded as WebP, optionally resized | `200` |
 
 The server verifies the Signed URL before parsing any `GET` path. Without a
 valid signature, even malformed or unknown paths return `403`.
@@ -96,10 +97,13 @@ unrecognized content uses `application/octet-stream`. Force a download with
 `disposition:attachment`. Explicit `disposition:inline` requires an eligible type.
 Type detection does not validate or sanitize files.
 
-Image Transformations currently require one JPEG and `format:webp`. Embedded
-thumbnails are allowed, but data after the JPEG end marker returns `422`.
+Image Transformations currently require a single static JPEG, PNG or WebP and
+`format:webp`. The proxy always re-encodes the image as lossy WebP, even for
+WebP inputs without resizing. Embedded JPEG thumbnails are allowed. Animated
+PNG (APNG) and WebP files, invalid PNG checksums and trailing data return `422`.
+
 The proxy corrects EXIF orientation, fits within the requested bounds without
-cropping or enlarging, and strips metadata. Responses include
+cropping or enlarging, preserves transparency and strips metadata. Responses include
 `Content-Type: image/webp` and `Content-Length`. `X-Result-Width` and
 `X-Result-Height` report the actual dimensions in pixels. The default is inline
 with a `.webp` filename. The proxy ignores ranges and conditional headers and

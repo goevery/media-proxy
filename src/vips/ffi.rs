@@ -21,7 +21,7 @@ struct MediaOutput {
 
 unsafe extern "C" {
     fn media_init() -> c_int;
-    fn media_jpeg_to_webp(
+    fn media_to_webp(
         input: *const u8,
         length: usize,
         max_width: u32,
@@ -44,7 +44,7 @@ pub(crate) fn init() -> Result<(), Error> {
     })
 }
 
-pub(super) fn jpeg_to_webp(
+pub(super) fn to_webp(
     input: &[u8],
     max_width: u32,
     max_height: u32,
@@ -67,7 +67,7 @@ pub(super) fn jpeg_to_webp(
     // SAFETY: input, output and sink stay live until all native work finishes.
     // The wrapper drops the lazy image graph and disconnects the writer on return.
     let status = unsafe {
-        media_jpeg_to_webp(
+        media_to_webp(
             input.as_ptr(),
             input.len(),
             max_width,

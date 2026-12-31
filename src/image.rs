@@ -66,10 +66,7 @@ impl Handler {
             return Err(HttpError::Unacceptable);
         }
 
-        let image = encode(permit, deadline, move || {
-            transform_jpeg(&input, width, height)
-        })
-        .await?;
+        let image = encode(permit, deadline, move || transform(&input, width, height)).await?;
         let presentation = presentation::webp(request);
         let response = Response::builder()
             .extension(WriteDeadline(deadline))
@@ -126,7 +123,7 @@ async fn encode(
 
         let webp = transform().map_err(|error| match error {
             vips::Error::Initialization => HttpError::Internal,
-            // Lazy JPEG decoding can also fail while writing the WebP.
+            // Lazy decoding can also fail while writing the WebP.
             vips::Error::InvalidImage | vips::Error::LimitExceeded | vips::Error::Processing => {
                 HttpError::Unacceptable
             }
@@ -145,7 +142,7 @@ async fn encode(
     }
 }
 
-fn transform_jpeg(
+fn transform(
     input: &[u8],
     width: Option<u32>,
     height: Option<u32>,
@@ -155,7 +152,7 @@ fn transform_jpeg(
     let width = width.unwrap_or(PROCESSING_LIMITS.max_input_dimension);
     let height = height.unwrap_or(PROCESSING_LIMITS.max_input_dimension);
 
-    vips::jpeg_to_webp(input, width, height, PROCESSING_LIMITS)
+    vips::to_webp(input, width, height, PROCESSING_LIMITS)
 }
 
 #[cfg(test)]
@@ -212,7 +209,7 @@ mod tests {
 
         let result = encode(permit, Instant::now(), move || {
             started.send(()).unwrap();
-            transform_jpeg(JPEG, None, None)
+            transform(JPEG, None, None)
         })
         .await;
 
@@ -230,7 +227,7 @@ mod tests {
         let mut encoding = std::pin::pin!(encode(permit, deadline, move || {
             started.send(()).unwrap();
             resume.blocking_recv().unwrap();
-            transform_jpeg(JPEG, None, None)
+            transform(JPEG, None, None)
         }));
 
         tokio::select! {
@@ -258,7 +255,7 @@ mod tests {
             (Some(32), Some(24), (12, 24)),
             (Some(8192), Some(8192), (48, 96)),
         ] {
-            let image = transform_jpeg(JPEG, width, height).unwrap();
+            let image = transform(JPEG, width, height).unwrap();
 
             assert_eq!((image.width, image.height), expected);
             assert_eq!(&image.bytes[8..12], b"WEBP");
@@ -272,12 +269,12 @@ mod tests {
 
         for height in [None, Some(9)] {
             assert_eq!(
-                transform_jpeg(wide, None, height).unwrap_err(),
+                transform(wide, None, height).unwrap_err(),
                 vips::Error::LimitExceeded
             );
         }
 
-        let image = transform_jpeg(wide, Some(8192), None).unwrap();
+        let image = transform(wide, Some(8192), None).unwrap();
 
         assert_eq!((image.width, image.height), (8192, 8));
     }
@@ -292,7 +289,7 @@ mod tests {
             jpeg[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
 
             assert_eq!(
-                transform_jpeg(&jpeg, Some(12), Some(24)).unwrap_err(),
+                transform(&jpeg, Some(12), Some(24)).unwrap_err(),
                 vips::Error::LimitExceeded
             );
         }

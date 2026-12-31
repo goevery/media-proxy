@@ -22,9 +22,9 @@ enum {
 };
 
 int media_init(void);
-int media_jpeg_to_webp(const uint8_t *input, size_t length,
-                       uint32_t max_width, uint32_t max_height,
-                       uint32_t max_input_dimension, uint64_t max_input_pixels,
-                       uint32_t max_output_dimension, MediaOutput *output);
+int media_to_webp(const uint8_t *input, size_t length,
+                  uint32_t max_width, uint32_t max_height,
+                  uint32_t max_input_dimension, uint64_t max_input_pixels,
+                  uint32_t max_output_dimension, MediaOutput *output);
 
 #endif
