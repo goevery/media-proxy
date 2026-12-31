@@ -371,7 +371,6 @@ fn rejects_empty_truncated_and_unsupported_inputs() {
         &JPEG[..128],
         &PNG[..PNG.len() - 1],
         &WEBP[..WEBP.len() - 1],
-        b"RIFF\x04\0\0\0WAVE",
         b"GIF89a",
     ] {
         assert_eq!(
@@ -379,6 +378,11 @@ fn rejects_empty_truncated_and_unsupported_inputs() {
             Error::InvalidImage
         );
     }
+
+    assert_eq!(
+        to_webp(b"RIFF\x04\0\0\0WAVE", 24, 24, LIMITS).unwrap_err(),
+        Error::UnsupportedFormat
+    );
 }
 
 #[test]
@@ -790,7 +794,7 @@ fn accepts_the_exact_output_limit_and_discards_overflow() {
             let size = encode(LIMITS.max_output_bytes).unwrap().bytes.len();
 
             assert_eq!(encode(size).unwrap().bytes.len(), size);
-            assert_eq!(encode(size - 1).unwrap_err(), Error::LimitExceeded);
+            assert_eq!(encode(size - 1).unwrap_err(), Error::OutputTooLarge);
         }
     }
 }

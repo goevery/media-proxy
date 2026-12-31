@@ -1,5 +1,6 @@
 //! Image Transformation admission, delivery and processing limits.
 
+use crate::logging::ImageMeasurements;
 use crate::server::{AuthorizedDelivery, DeliveryResult, HttpError, WriteDeadline, full_body};
 use crate::transformation::MAX_OUTPUT_DIMENSION;
 use crate::{gcs, presentation, vips};
@@ -45,23 +46,36 @@ impl Handler {
         &self,
         delivery: AuthorizedDelivery<'_>,
         storage: &gcs::Client,
+        measurements: &mut ImageMeasurements,
     ) -> DeliveryResult {
         let request = delivery.request();
         let Some(transformation) = request.transformation else {
             return Err(HttpError::Unacceptable);
         };
 
-        let permit = self.admit().await.ok_or(HttpError::Overloaded)?;
+        let permit = measurements.queue.wait(self.admit()).await?;
         let deadline = Instant::now() + TRANSFORMATION_TIMEOUT;
 
-        let input = timeout_at(deadline, storage.download(&delivery, MAX_INPUT_BYTES))
+        let download = timeout_at(deadline, storage.download(&delivery, MAX_INPUT_BYTES));
+        let input = measurements
+            .download
+            .measure(download)
             .await
-            .map_err(|_| HttpError::Timeout)??;
+            .map_err(|_| HttpError::TransformationDeadline)??;
+        measurements.input_bytes = Some(input.len());
+        if input.is_empty() {
+            return Err(HttpError::InvalidImage);
+        }
 
-        let image = encode(permit, deadline, move || {
+        let processing = encode(permit, deadline, move || {
             vips::transform(&input, transformation, PROCESSING_LIMITS)
-        })
-        .await?;
+        });
+        let image = measurements.processing.measure(processing).await?;
+        measurements.encoded(
+            image.output.input_format,
+            image.output.width,
+            image.output.height,
+        );
 
         let presentation = presentation::image(request, transformation.format);
         let response = Response::builder()
@@ -75,25 +89,28 @@ impl Handler {
             .map_err(|_| HttpError::Internal)?;
 
         if Instant::now() >= deadline {
-            return Err(HttpError::Timeout);
+            return Err(HttpError::TransformationDeadline);
         }
 
         Ok(response)
     }
 
-    async fn admit(&self) -> Option<OwnedSemaphorePermit> {
+    async fn admit(&self) -> Result<OwnedSemaphorePermit, HttpError> {
         if let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() {
-            return Some(permit);
+            return Ok(permit);
         }
 
         // The queue slot is released on admission, timeout or cancellation.
-        let _queue_slot = self.waiting.try_acquire().ok()?;
+        let _queue_slot = self
+            .waiting
+            .try_acquire()
+            .map_err(|_| HttpError::QueueFull)?;
 
         // At the deadline, reject even if a slot just became available.
         tokio::select! {
             biased;
-            _ = sleep(self.max_queue_wait) => None,
-            permit = Arc::clone(&self.active).acquire_owned() => permit.ok(),
+            _ = sleep(self.max_queue_wait) => Err(HttpError::QueueTimeout),
+            permit = Arc::clone(&self.active).acquire_owned() => permit.map_err(|_| HttpError::Internal),
         }
     }
 }
@@ -114,15 +131,17 @@ async fn encode(
     let worker = spawn_blocking(move || {
         // The shared blocking pool may have queued this job past its deadline.
         if Instant::now() >= deadline {
-            return Err(HttpError::Timeout);
+            return Err(HttpError::TransformationDeadline);
         }
 
         let output = transform().map_err(|error| match error {
             vips::Error::Initialization => HttpError::Internal,
+            vips::Error::UnsupportedFormat => HttpError::UnsupportedFormat,
+            vips::Error::InvalidImage => HttpError::InvalidImage,
+            vips::Error::LimitExceeded => HttpError::ImageLimit,
+            vips::Error::OutputTooLarge => HttpError::OutputTooLarge,
             // Lazy decoding can also fail while writing the output.
-            vips::Error::InvalidImage | vips::Error::LimitExceeded | vips::Error::Processing => {
-                HttpError::Unacceptable
-            }
+            vips::Error::Processing => HttpError::Processing,
         })?;
 
         Ok(InFlightImage {
@@ -133,7 +152,7 @@ async fn encode(
 
     tokio::select! {
         biased;
-        _ = sleep_until(deadline) => Err(HttpError::Timeout),
+        _ = sleep_until(deadline) => Err(HttpError::TransformationDeadline),
         result = worker => result.map_err(|_| HttpError::Internal)?,
     }
 }
@@ -189,14 +208,14 @@ mod tests {
         }
 
         let start = Instant::now();
-        assert!(handler.admit().await.is_none());
+        assert!(matches!(handler.admit().await, Err(HttpError::QueueFull)));
         assert_eq!(start.elapsed(), Duration::ZERO);
 
         drop(first);
         let _next = waiting.remove(0).await.unwrap();
         let mut replacement = std::pin::pin!(handler.admit());
         assert!(replacement.as_mut().poll(&mut context).is_pending());
-        assert!(handler.admit().await.is_none());
+        assert!(matches!(handler.admit().await, Err(HttpError::QueueFull)));
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
@@ -212,7 +231,7 @@ mod tests {
         })
         .await;
 
-        assert!(matches!(result, Err(HttpError::Timeout)));
+        assert!(matches!(result, Err(HttpError::TransformationDeadline)));
         assert!(running.await.is_err());
     }
 
@@ -223,20 +242,31 @@ mod tests {
         let deadline = Instant::now() + TRANSFORMATION_TIMEOUT;
         let (started, running) = oneshot::channel();
         let (finish, resume) = oneshot::channel();
-        let mut encoding = std::pin::pin!(encode(permit, deadline, move || {
+        let processing = encode(permit, deadline, move || {
             started.send(()).unwrap();
             resume.blocking_recv().unwrap();
             transform(JPEG, webp(None, None))
-        }));
+        });
+        let mut measurements = ImageMeasurements::new(ImageFormat::Webp);
+        let mut encoding = Box::pin(measurements.processing.measure(processing));
 
         tokio::select! {
             _ = &mut encoding => panic!("expected a running worker"),
             result = running => result.unwrap(),
         }
         advance(TRANSFORMATION_TIMEOUT).await;
-        assert!(matches!(encoding.await, Err(HttpError::Timeout)));
-        assert!(handler.admit().await.is_none());
+        assert!(matches!(
+            encoding.await,
+            Err(HttpError::TransformationDeadline)
+        ));
+        assert!(matches!(handler.admit().await, Err(HttpError::QueueFull)));
 
+        // The stream stopped waiting five seconds ago, but the worker is still running.
+        advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            serde_json::to_value(measurements.processing).unwrap(),
+            30_000.0
+        );
         finish.send(()).unwrap();
         tokio::time::resume();
         let _next = timeout(Duration::from_secs(3), handler.active.acquire())

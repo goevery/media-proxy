@@ -10,8 +10,24 @@ pub(crate) struct ImageTransformation {
     pub(crate) format: ImageFormat,
 }
 
+/// Format identified by the decoder, independent of the requested encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum InputFormat {
+    Jpeg,
+    Png,
+    Webp,
+    Avif,
+    Heic,
+    Gif,
+    Tiff,
+    Jxl,
+    Svg,
+}
+
 // Encoder tags shared with vips.h.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub(crate) enum ImageFormat {
     Jpeg = 1,

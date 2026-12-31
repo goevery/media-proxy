@@ -1,6 +1,6 @@
 //! Synchronous image processing. Only compressed bytes cross the native boundary.
 
-use crate::transformation::ImageTransformation;
+use crate::transformation::{ImageTransformation, InputFormat};
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
@@ -16,6 +16,7 @@ pub(crate) struct Limits {
 
 #[derive(Debug)]
 pub(crate) struct EncodedImage {
+    pub(crate) input_format: InputFormat,
     pub(crate) bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -24,8 +25,10 @@ pub(crate) struct EncodedImage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     Initialization,
+    UnsupportedFormat,
     InvalidImage,
     LimitExceeded,
+    OutputTooLarge,
     Processing,
 }
 
@@ -50,6 +53,7 @@ struct MediaOptions {
 struct MediaOutput {
     context: *mut c_void,
     write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+    input_format: c_int,
     width: u32,
     height: u32,
 }
@@ -102,6 +106,7 @@ pub(crate) fn transform(
     let mut output = MediaOutput {
         context: (&raw mut sink).cast(),
         write,
+        input_format: 0,
         width: 0,
         height: 0,
     };
@@ -111,14 +116,27 @@ pub(crate) fn transform(
     let status = unsafe { media_transform(input.as_ptr(), input.len(), &options, &mut output) };
 
     match status {
-        _ if sink.exceeded => Err(Error::LimitExceeded),
+        _ if sink.exceeded => Err(Error::OutputTooLarge),
         0 => Ok(EncodedImage {
+            input_format: match output.input_format {
+                1 => InputFormat::Jpeg,
+                2 => InputFormat::Png,
+                3 => InputFormat::Webp,
+                4 => InputFormat::Avif,
+                5 => InputFormat::Heic,
+                6 => InputFormat::Gif,
+                7 => InputFormat::Tiff,
+                8 => InputFormat::Jxl,
+                9 => InputFormat::Svg,
+                _ => return Err(Error::Processing),
+            },
             bytes: sink.bytes,
             width: output.width,
             height: output.height,
         }),
         1 => Err(Error::InvalidImage),
         2 => Err(Error::LimitExceeded),
+        4 => Err(Error::UnsupportedFormat),
         _ => Err(Error::Processing),
     }
 }
@@ -127,8 +145,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Initialization => "failed to initialize the required libvips codecs",
-            Self::InvalidImage => "invalid or unsupported image",
+            Self::UnsupportedFormat => "unsupported or unrecognized image format",
+            Self::InvalidImage => "invalid image",
             Self::LimitExceeded => "image exceeds processing limits",
+            Self::OutputTooLarge => "encoded image exceeds the byte limit",
             Self::Processing => "image processing failed",
         })
     }

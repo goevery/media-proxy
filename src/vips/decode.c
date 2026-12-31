@@ -4,19 +4,21 @@
 #include <webp/decode.h>
 
 static int prepare_raster(Buffer input, const MediaOptions *options, VipsImage **first,
-                          const char **profile);
+                          const char **profile, int *format);
 static const char *output_profile(VipsImage *header);
 static int check_jxl(Buffer input, const MediaOptions *options);
 
-int decode(Buffer input, const MediaOptions *options, VipsImage **image) {
+int decode(Buffer input, const MediaOptions *options, VipsImage **image, int *format) {
     const uint8_t *data = input.data;
     if (data[0] == '<' || g_ascii_isspace(data[0]) ||
-        (input.length >= 3 && !memcmp(data, "\xef\xbb\xbf", 3)))
+        (input.length >= 3 && !memcmp(data, "\xef\xbb\xbf", 3))) {
+        *format = MEDIA_SVG;
         return render_svg(input, options, image);
+    }
 
     g_autoptr(VipsImage) first = NULL;
     const char *profile = "srgb";
-    int status = prepare_raster(input, options, &first, &profile);
+    int status = prepare_raster(input, options, &first, &profile, format);
     if (status != MEDIA_OK)
         return status;
 
@@ -69,16 +71,17 @@ int check_dimensions(uint32_t width, uint32_t height, const MediaOptions *option
 // Return the selected image, or leave it NULL for loaders that can shrink
 // directly from the validated buffer without selecting a different page.
 static int prepare_raster(Buffer input, const MediaOptions *options, VipsImage **first,
-                          const char **profile) {
+                          const char **profile, int *format) {
     // libvips' auto-detection does not recognize the AVIF sequence brand.
     if (input.length >= 12 && !memcmp(input.data + 4, "ftyp", 4))
-        return load_heif(input, options, first);
+        return load_heif(input, options, first, format);
 
     const char *loader = vips_foreign_find_load_buffer(input.data, input.length);
     if (!loader)
-        return MEDIA_INVALID_IMAGE;
+        return MEDIA_UNSUPPORTED_FORMAT;
 
     if (!strcmp(loader, "VipsForeignLoadWebpBuffer")) {
+        *format = MEDIA_WEBP;
         // The libvips WebP loader allocates a canvas even for a header read.
         // It composites just the first frame onto that canvas by default.
         WebPBitstreamFeatures features;
@@ -89,26 +92,33 @@ static int prepare_raster(Buffer input, const MediaOptions *options, VipsImage *
         return check_dimensions(features.width, features.height, options);
     }
 
-    if (!strcmp(loader, "VipsForeignLoadPngBuffer"))
+    if (!strcmp(loader, "VipsForeignLoadPngBuffer")) {
+        *format = MEDIA_PNG;
         return load_png(input, options, first);
+    }
 
     bool jpeg = !strcmp(loader, "VipsForeignLoadJpegBuffer");
     if (jpeg) {
+        *format = MEDIA_JPEG;
         if (!valid_jpeg(input))
             return MEDIA_INVALID_IMAGE;
     } else if (!strcmp(loader, "VipsForeignLoadJxlBuffer")) {
+        *format = MEDIA_JXL;
         int status = check_jxl(input, options);
         if (status != MEDIA_OK)
             return status;
     } else if (!strcmp(loader, "VipsForeignLoadNsgifBuffer")) {
+        *format = MEDIA_GIF;
         if (!valid_gif(input))
             return MEDIA_INVALID_IMAGE;
 
         int status = check_dimensions(le16(input.data + 6), le16(input.data + 8), options);
         if (status != MEDIA_OK)
             return status;
-    } else if (strcmp(loader, "VipsForeignLoadTiffBuffer")) {
-        return MEDIA_INVALID_IMAGE;
+    } else if (!strcmp(loader, "VipsForeignLoadTiffBuffer")) {
+        *format = MEDIA_TIFF;
+    } else {
+        return MEDIA_UNSUPPORTED_FORMAT;
     }
 
     // Select page zero before fitting. thumbnail_buffer can otherwise treat

@@ -99,6 +99,33 @@ For local storage reads, run `gcloud auth application-default login` or set
 attached service account. The runtime identity needs `storage.objects.get` on
 the configured objects. Startup doesn’t fetch a token or check bucket permissions.
 
+## Logging
+
+The proxy writes single-line JSON to stdout for startup (including `listen_addr`),
+fatal errors, connection failures and each finished origin request. Cloud CDN
+cache hits don’t reach the proxy.
+
+Check `outcome` as well as `httpRequest.status`: a `200` can still end in an
+interrupted transfer. The proxy omits the status if it never sent headers.
+`httpRequest.latency` covers the whole stream, `headers_ms` measures time to
+headers and `write_wait_ms` totals waits for HTTP/2 flow control. `response_bytes`
+counts body bytes accepted by HTTP/2, not confirmed receipt by the recipient.
+A valid W3C `traceparent` links the summary to its trace.
+
+- **Raw:** `storage_reads` counts object read attempts. `body_wait_ms` measures
+  time waiting for response data after headers, separate from HTTP/2 backpressure.
+- **Image Transformations:** `queue_ms`, `download_ms` and `processing_ms` cover
+  admission waits, input download and waiting for the worker. The summary includes
+  input bytes, input and output formats and actual result dimensions when known.
+
+A cancelled or timed-out request records only the time it waited, even if native
+processing continues. Stages that never started are omitted.
+
+Application logs omit URLs, filenames and storage identifiers. Logging is best
+effort: if the queue fills or a write fails, the next successful runtime entry
+reports `dropped_logs`. Cloud Run’s separate request logs can include private
+media paths. Review log retention and exports before serving private files.
+
 ## HTTP API
 
 | Endpoint | Purpose | Current authorized response |

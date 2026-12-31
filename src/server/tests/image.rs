@@ -108,7 +108,7 @@ async fn a_slot_released_at_the_deadline_goes_to_the_next_request() {
 
 #[tokio::test]
 async fn a_full_image_queue_does_not_block_raw_or_override_authorization() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let _active = server.image.hold_slot_for_test().await;
     let mut sender = h2c(Arc::clone(&server), 65535).await;
     let checks = async {
@@ -125,10 +125,20 @@ async fn a_full_image_queue_does_not_block_raw_or_override_authorization() {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        let excess = get(&mut sender, signed(IMAGE)).await;
+        assert_eq!(excess.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            get(&mut sender, signed(IMAGE)).await.status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            excess.collect().await.unwrap().to_bytes(),
+            r#"{"error":"overloaded"}"#
         );
+
+        assert_eq!(logs.take()["reason"], "forbidden");
+        assert_eq!(logs.take()["reason"], "not_found");
+        let record = logs.take();
+        assert_eq!(record["reason"], "queue_full");
+        assert_eq!(record["queue_ms"], 0.0);
+        assert!(record.get("download_ms").is_none());
+        assert!(record.get("processing_ms").is_none());
 
         let (_, response) = tokio::join!(
             object(&storage, PATH, JPEG.len(), JPEG),
@@ -325,7 +335,8 @@ async fn raw_preserves_all_frames_and_pages() {
 
 #[tokio::test]
 async fn rejects_invalid_images_and_oversized_results_without_returning_raw() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
+    let mut sender = h2c(server, 65535).await;
     let wide = include_bytes!("../../../test/fixtures/wide.jpg");
     let multiple = [JPEG, JPEG].concat();
     let truncated_scan = [&JPEG[..JPEG.len() - 20], b"\xff\xd9"].concat();
@@ -346,21 +357,39 @@ async fn rejects_invalid_images_and_oversized_results_without_returning_raw() {
     ] {
         let (_, response) = tokio::join!(
             object(&storage, PATH, data.len(), data),
-            server.handle(signed(IMAGE), before_expiry())
+            get(&mut sender, signed(IMAGE))
         );
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         assert!(!response.headers().contains_key("x-result-width"));
         assert_eq!(
-            bytes(response).await,
+            response.collect().await.unwrap().to_bytes(),
             r#"{"error":"unacceptable_delivery"}"#
         );
+
+        let record = logs.take();
+        assert_eq!(record["input_bytes"], data.len());
+        assert_eq!(record["output_format"], "webp");
+        assert!(record["processing_ms"].is_number());
+        assert!(record.get("result_width").is_none());
+        assert!(record.get("result_height").is_none());
+        if data == wide {
+            assert_eq!(record["reason"], "image_limit_exceeded");
+        } else if data == b"not an image" {
+            assert_eq!(record["reason"], "unsupported_format");
+        } else {
+            // A malformed image can fail in the loader or during lazy evaluation.
+            assert!(matches!(
+                record["reason"].as_str(),
+                Some("invalid_image" | "processing_failure")
+            ));
+        }
     }
 }
 
 #[tokio::test]
 async fn rejects_empty_and_oversized_images_from_headers_alone() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(server, 65535).await;
 
     for size in [0, INPUT_LIMIT + 1] {
@@ -375,6 +404,18 @@ async fn rejects_empty_and_oversized_images_from_headers_alone() {
             response.collect().await.unwrap().to_bytes(),
             r#"{"error":"unacceptable_delivery"}"#
         );
+
+        let record = logs.take();
+        assert!(record["download_ms"].is_number());
+        assert!(record.get("processing_ms").is_none());
+        assert!(record.get("input_format").is_none());
+        if size == 0 {
+            assert_eq!(record["reason"], "invalid_image");
+            assert_eq!(record["input_bytes"], 0);
+        } else {
+            assert_eq!(record["reason"], "input_too_large");
+            assert!(record.get("input_bytes").is_none());
+        }
     }
 }
 
@@ -440,12 +481,19 @@ async fn truncated_image_downloads_fail_before_headers_and_release_the_slot() {
 
 #[tokio::test]
 async fn cancelling_an_image_request_aborts_the_download_and_releases_its_slot() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(server, 65535).await;
 
     // Dropping the HTTP/2 request before response headers resets its stream.
     let mut socket = tokio::select! {
-        socket = object(&storage, PATH, JPEG.len(), &JPEG[..16]) => socket,
+        socket = async {
+            let socket = object(&storage, PATH, JPEG.len(), &JPEG[..16]).await;
+            pause();
+            advance(Duration::from_secs(2)).await;
+            resume();
+
+            socket
+        } => socket,
         _ = get(&mut sender, signed(IMAGE)) => panic!("expected an incomplete download"),
     };
     let closed = timeout(Duration::from_secs(3), socket.read_u8())
@@ -456,11 +504,29 @@ async fn cancelling_an_image_request_aborts_the_download_and_releases_its_slot()
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
     ));
 
+    let cancelled = logs.take();
+    assert_eq!(cancelled["operation"], "image");
+    assert_eq!(cancelled["outcome"], "cancelled");
+    assert_eq!(cancelled["severity"], "INFO");
+    assert_eq!(cancelled["response_bytes"], 0);
+    assert!(cancelled["download_ms"].as_f64().unwrap() >= 2000.0);
+    assert!(cancelled.get("input_bytes").is_none());
+    assert!(cancelled.get("processing_ms").is_none());
+    assert!(cancelled["httpRequest"].get("status").is_none());
+    assert!(cancelled.get("headers_ms").is_none());
+    assert!(cancelled.get("write_wait_ms").is_none());
+
     let (_, next) = tokio::join!(
         object(&storage, PATH, JPEG.len(), JPEG),
         get(&mut sender, signed(IMAGE))
     );
     assert_eq!(next.status(), StatusCode::OK);
+    let output = next.collect().await.unwrap().to_bytes();
+    let completed = logs.take();
+    assert_eq!(completed["operation"], "image");
+    assert_eq!(completed["outcome"], "completed");
+    assert_eq!(completed["response_bytes"], output.len());
+    logs.assert_empty();
 }
 
 #[tokio::test]
@@ -490,7 +556,7 @@ async fn the_last_slice_of_the_encoded_buffer_owns_the_transformation_slot() {
 
 #[tokio::test]
 async fn cancelling_an_image_write_frees_the_slot_without_waiting_for_the_deadline() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(Arc::clone(&server), 0).await;
     let (_, response) = tokio::join!(
         object(&storage, PATH, JPEG.len(), JPEG),
@@ -508,11 +574,18 @@ async fn cancelling_an_image_write_frees_the_slot_without_waiting_for_the_deadli
     let _next = timeout(Duration::from_secs(1), server.image.hold_slot_for_test())
         .await
         .unwrap();
+
+    let record = logs.take();
+    assert_eq!(record["outcome"], "cancelled");
+    assert_eq!(record["httpRequest"]["status"], 200);
+    assert_eq!(record["response_bytes"], 0);
+    assert!(record["write_wait_ms"].as_f64().unwrap() >= 1000.0);
+    logs.assert_empty();
 }
 
 #[tokio::test(start_paused = true)]
 async fn h2c_writes_use_the_deadline_from_admission_not_queue_entry_or_write_progress() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let active = server.image.hold_slot_for_test().await;
     let mut sender = h2c(Arc::clone(&server), 8).await;
     let send = async {
@@ -542,6 +615,24 @@ async fn h2c_writes_use_the_deadline_from_admission_not_queue_entry_or_write_pro
 
     sleep(Duration::from_secs(3)).await;
     assert!(body.collect().await.is_err());
+
+    let record = logs.take();
+    assert_eq!(record["operation"], "image");
+    assert_eq!(record["outcome"], "interrupted");
+    assert_eq!(record["reason"], "transformation_deadline");
+    assert_eq!(record["httpRequest"]["status"], 200);
+    assert_eq!(record["response_bytes"], 24);
+    assert_eq!(record["input_format"], "jpeg");
+    assert_eq!(record["output_format"], "webp");
+    let queue = record["queue_ms"].as_f64().unwrap();
+    let download = record["download_ms"].as_f64().unwrap();
+    let processing = record["processing_ms"].as_f64().unwrap();
+    assert!(queue >= 8000.0);
+    assert!(download >= 9000.0);
+    assert!(record["headers_ms"].as_f64().unwrap() >= queue + download + processing);
+    assert!(record["write_wait_ms"].as_f64().unwrap() >= 20_000.0);
+    logs.assert_empty();
+
     let _next = server.image.hold_slot_for_test().await;
     let head = Request::head(RAW).body(()).unwrap();
     assert_eq!(
@@ -552,9 +643,10 @@ async fn h2c_writes_use_the_deadline_from_admission_not_queue_entry_or_write_pro
 
 #[tokio::test]
 async fn the_download_deadline_includes_time_spent_waiting_for_storage_headers() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
+    let mut sender = h2c(server, 65535).await;
     let start = Instant::now();
-    let mut request = std::pin::pin!(server.handle(signed(IMAGE), before_expiry()));
+    let mut request = std::pin::pin!(get(&mut sender, signed(IMAGE)));
     let mut socket = tokio::select! {
         socket = accept(&storage, PATH) => socket,
         _ = &mut request => panic!("expected an image download"),
@@ -577,6 +669,16 @@ async fn the_download_deadline_includes_time_spent_waiting_for_storage_headers()
     pause();
     let response = request.await;
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(bytes(response).await, r#"{"error":"timeout"}"#);
+    assert_eq!(
+        response.collect().await.unwrap().to_bytes(),
+        r#"{"error":"timeout"}"#
+    );
     assert_eq!(start.elapsed().as_secs(), 30);
+
+    let record = logs.take();
+    assert_eq!(record["reason"], "transformation_deadline");
+    assert!(record["download_ms"].as_f64().unwrap() >= 29_999.0);
+    assert!(record.get("input_bytes").is_none());
+    assert!(record.get("processing_ms").is_none());
+    logs.assert_empty();
 }

@@ -68,7 +68,7 @@ async fn validators(server: &Server, storage: &TcpListener, data: &[u8]) -> Head
 
 #[tokio::test]
 async fn h2c_selects_exact_bytes_and_uses_the_same_validators_and_media_type() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let data = file();
     let tag = validators(&server, &storage, &data).await;
     let mut sender = h2c(server, 65535).await;
@@ -87,6 +87,7 @@ async fn h2c_selects_exact_bytes_and_uses_the_same_validators_and_media_type() {
         ("bytes=-10001", 0..10000),
         ("bytes=0-", 0..10000),
     ] {
+        let mut reads = 1;
         let send = async {
             match range {
                 "bytes=0-" => {
@@ -96,6 +97,7 @@ async fn h2c_selects_exact_bytes_and_uses_the_same_validators_and_media_type() {
                 _ => {
                     prefix(&storage, &data).await;
                     if span.end > 4096 {
+                        reads += 1;
                         partial(&storage, PINNED, range, &data, span.clone(), 42).await;
                     }
                 }
@@ -112,7 +114,15 @@ async fn h2c_selects_exact_bytes_and_uses_the_same_validators_and_media_type() {
         assert_eq!(response.headers()[CONTENT_TYPE], "image/jpeg");
         assert_eq!(response.headers()[ETAG], tag);
         assert_eq!(response.headers()[LAST_MODIFIED], DATE);
-        assert_eq!(response.collect().await.unwrap().to_bytes(), &data[span]);
+        let bytes = response.collect().await.unwrap().to_bytes();
+        assert_eq!(bytes, &data[span]);
+
+        let record = logs.take();
+        assert_eq!(record["storage_reads"], reads, "{range}");
+        assert_eq!(record["httpRequest"]["status"], 206);
+        assert_eq!(record["outcome"], "completed");
+        assert_eq!(record["response_bytes"], bytes.len());
+        logs.assert_empty();
     }
 }
 
@@ -142,7 +152,7 @@ async fn multiple_or_malformed_ranges_are_ignored() {
 
 #[tokio::test]
 async fn h2c_revalidation_does_not_wait_for_object_bytes_unless_inline_is_required() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let tag = validators(&server, &storage, JPEG).await;
     let mut sender = h2c(server, 65535).await;
 
@@ -163,6 +173,14 @@ async fn h2c_revalidation_does_not_wait_for_object_bytes_unless_inline_is_requir
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(response.headers()[ETAG], tag);
         assert!(response.collect().await.unwrap().to_bytes().is_empty());
+
+        let record = logs.take();
+        assert_eq!(record["httpRequest"]["status"], 304);
+        assert_eq!(record["storage_reads"], 1);
+        assert!(record.get("body_wait_ms").is_none());
+        assert_eq!(record["outcome"], "completed");
+        assert_eq!(record["response_bytes"], 0);
+        logs.assert_empty();
     }
 
     let mut inline = signed("/photos/cGhvdG8uanBn/raw/disposition:inline");
@@ -350,7 +368,8 @@ async fn unsatisfiable_ranges_report_total_size_unless_if_range_misses() {
 
 #[tokio::test]
 async fn empty_objects_have_validators_even_when_storage_rejects_the_prefix() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
+    let mut sender = h2c(server, 65535).await;
     for (expected, content_range) in [(416, ""), (416, "Content-Range: bytes */0\r\n"), (304, "")] {
         let mut request = ranged("bytes=1-");
         if expected == 304 {
@@ -367,14 +386,20 @@ async fn empty_objects_have_validators_even_when_storage_rejects_the_prefix() {
             socket.write_all(headers.as_bytes()).await.unwrap();
             object(&storage, PATH, 0, &[]).await;
         };
-        let (_, response) = tokio::join!(send, server.handle(request, before_expiry()));
+        let (_, response) = tokio::join!(send, get(&mut sender, request));
         assert_eq!(response.status(), expected);
         if expected == 416 {
             assert_eq!(response.headers()[CONTENT_RANGE], "bytes */0");
         } else {
             assert_eq!(response.headers()[LAST_MODIFIED], DATE);
-            assert!(bytes(response).await.is_empty());
         }
+
+        let body = response.collect().await.unwrap().to_bytes();
+        assert_eq!(body.is_empty(), expected == 304);
+        let record = logs.take();
+        assert_eq!(record["storage_reads"], 2);
+        assert!(record.get("body_wait_ms").is_none());
+        logs.assert_empty();
     }
 }
 
@@ -430,7 +455,8 @@ async fn dropping_a_partial_response_releases_the_raw_slot() {
 
 #[tokio::test]
 async fn never_mixes_versions_or_exposes_the_identification_prefix_on_failure() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
+    let mut sender = h2c(server, 65535).await;
     let data = file();
     for (generation, size) in [(43, 10000), (42, 9999)] {
         let send = async {
@@ -445,11 +471,16 @@ async fn never_mixes_versions_or_exposes_the_identification_prefix_on_failure() 
             )
             .await;
         };
-        let (_, response) = tokio::join!(
-            send,
-            server.handle(ranged("bytes=7000-7001"), before_expiry())
-        );
+        let (_, response) = tokio::join!(send, get(&mut sender, ranged("bytes=7000-7001")));
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(bytes(response).await, r#"{"error":"storage_failure"}"#);
+        assert_eq!(
+            response.collect().await.unwrap().to_bytes(),
+            r#"{"error":"storage_failure"}"#
+        );
+
+        let record = logs.take();
+        assert_eq!(record["reason"], "storage_failure");
+        assert_eq!(record["storage_reads"], 2);
+        assert!(record.get("body_wait_ms").is_none());
     }
 }

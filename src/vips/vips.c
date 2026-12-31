@@ -59,7 +59,7 @@ int media_transform(const uint8_t *data, size_t length,
         return MEDIA_INVALID_IMAGE;
 
     g_autoptr(VipsImage) image = NULL;
-    int status = decode((Buffer){data, length}, options, &image);
+    int status = decode((Buffer){data, length}, options, &image, &output->input_format);
     if (status == MEDIA_OK)
         status = encode(image, options, output);
 

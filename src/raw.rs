@@ -34,15 +34,16 @@ impl Handler {
         delivery: AuthorizedDelivery<'_>,
         headers: &HeaderMap,
         storage: &Client,
+        storage_reads: &mut u8,
     ) -> DeliveryResult {
         debug_assert!(delivery.request().is_raw());
 
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
-            .map_err(|_| HttpError::Overloaded)?;
+            .map_err(|_| HttpError::RawFull)?;
 
         let requested = ByteRange::parse(headers);
-        let mut object = read_start(storage, &delivery, requested).await?;
+        let mut object = read_start(storage, &delivery, requested, storage_reads).await?;
         let tag = etag(&delivery, object.generation);
         let mut response = Response::builder()
             .header(ACCEPT_RANGES, "bytes")
@@ -85,7 +86,7 @@ impl Handler {
         let replay = if response_range.end <= object.range.end {
             Some((prefix, remainder))
         } else {
-            object = read_pinned(storage, &delivery, range, object).await?;
+            object = read_pinned(storage, &delivery, range, object, storage_reads).await?;
             None
         };
 
@@ -104,6 +105,7 @@ async fn read_start(
     storage: &Client,
     delivery: &AuthorizedDelivery<'_>,
     requested: Option<ByteRange>,
+    storage_reads: &mut u8,
 ) -> Result<ObjectRead, HttpError> {
     let prefix_end = PREFIX_BYTES as u64 - 1;
     let range = match requested {
@@ -118,10 +120,12 @@ async fn read_start(
         }),
     };
 
+    *storage_reads += 1;
     match storage.read(delivery, range, None).await {
         // Only an empty object can reject a range beginning at zero. A 416
         // need not provide validators, so obtain them before evaluating conditions.
         Err(gcs::Error::Unsatisfiable { .. }) => {
+            *storage_reads += 1;
             let empty = storage.read(delivery, None, None).await?;
             if empty.size != 0 {
                 return Err(HttpError::Storage);
@@ -214,6 +218,7 @@ async fn read_pinned(
     delivery: &AuthorizedDelivery<'_>,
     range: Option<ByteRange>,
     first: ObjectRead,
+    storage_reads: &mut u8,
 ) -> Result<ObjectRead, HttpError> {
     let generation = first.generation;
     let size = first.size;
@@ -221,6 +226,7 @@ async fn read_pinned(
     drop(first);
 
     // The storage client already checks the requested generation and range.
+    *storage_reads += 1;
     let object = storage.read(delivery, range, Some(generation)).await?;
     if object.size != size || object.last_modified != modified {
         return Err(HttpError::Storage);
@@ -254,7 +260,7 @@ fn streaming_body(
             }
         }
 
-        while let Some(chunk) = object.chunk().await.map_err(|_| "storage stream interrupted")? {
+        while let Some(chunk) = object.chunk().await? {
             yield Frame::data(chunk);
         }
     };

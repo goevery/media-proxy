@@ -23,12 +23,13 @@ static void set_track_profile(Buffer fields, VipsImage *image);
 static Buffer child(Buffer boxes, const char *name);
 static bool next_box(Buffer *boxes, const uint8_t **type, Buffer *contents);
 
-int load_heif(Buffer input, const MediaOptions *options, VipsImage **image) {
+int load_heif(Buffer input, const MediaOptions *options, VipsImage **image, int *format) {
     Buffer movie = {0};
     uint32_t codec = heif_codec(input, &movie);
     if (!codec)
         return MEDIA_INVALID_IMAGE;
 
+    *format = codec == heif_fourcc('a', 'v', '0', '1') ? MEDIA_AVIF : MEDIA_HEIC;
     g_autoptr(heif_context) ctx = heif_context_alloc();
     if (!ctx)
         return MEDIA_FAILED;

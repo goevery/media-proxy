@@ -1,4 +1,5 @@
 use super::*;
+use crate::logging::CapturedLogs;
 use hyper::body::Incoming;
 use hyper::client::conn::http2 as client;
 use hyper::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, ETAG, LAST_MODIFIED};
@@ -11,6 +12,7 @@ use tokio::time::timeout;
 mod auth;
 mod conversions;
 mod image;
+mod logging;
 mod ranges;
 mod raw;
 mod shutdown;
@@ -25,6 +27,14 @@ const PREFIX: &str = "URLPrefix=aHR0cHM6Ly9tZWRpYS5leGFtcGxlLmNvbS8=&Expires=410
 const JPEG: &[u8] = include_bytes!("../../../test/fixtures/oriented.jpg");
 const DATE: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 
+impl Server {
+    async fn handle<B>(&self, request: Request<B>, now: SystemTime) -> Response<Body> {
+        let mut log = RequestLog::start(request.method(), request.headers());
+
+        self.respond(request, now, &mut log).await
+    }
+}
+
 impl<'a> AuthorizedDelivery<'a> {
     pub(crate) fn for_test(bucket: &'a str, path: &'a str) -> Self {
         Self {
@@ -34,7 +44,7 @@ impl<'a> AuthorizedDelivery<'a> {
     }
 }
 
-fn server(endpoint: &str) -> Arc<Server> {
+fn server(endpoint: &str) -> (Arc<Server>, CapturedLogs) {
     let verifier = Verifier::new(
         "media.example.com",
         [("test".into(), std::array::from_fn(|i| i as u8))].into(),
@@ -45,20 +55,31 @@ fn server(endpoint: &str) -> Arc<Server> {
     ]
     .into();
 
-    Arc::new(Server::new(
+    let (log, entries) = CapturedLogs::channel();
+    let server = Arc::new(Server::new(
         verifier,
         buckets,
         gcs::Client::for_test(endpoint),
         crate::raw::Handler::new(1),
         crate::image::Handler::new(1, 1, crate::MAX_TRANSFORMATION_QUEUE_WAIT),
-    ))
+        log,
+    ));
+
+    (server, entries)
 }
 
 async fn origin() -> (Arc<Server>, TcpListener) {
+    let (server, storage, _) = logged_origin().await;
+
+    (server, storage)
+}
+
+async fn logged_origin() -> (Arc<Server>, TcpListener, CapturedLogs) {
     let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", storage.local_addr().unwrap());
+    let (server, entries) = server(&endpoint);
 
-    (server(&endpoint), storage)
+    (server, storage, entries)
 }
 
 fn before_expiry() -> SystemTime {
@@ -140,19 +161,22 @@ async fn bytes(response: Response<Body>) -> Bytes {
 
 #[tokio::test]
 async fn maps_pre_header_failures_without_exposing_storage_details() {
-    let (server, storage) = origin().await;
-    for (status, headers, expected, code) in [
-        (404, "", 404, "not_found"),
-        (403, "", 502, "storage_failure"),
-        (504, "", 504, "timeout"),
+    let (server, storage, logs) = logged_origin().await;
+    let mut sender = h2c(server, 65535).await;
+    for (status, headers, expected, code, outcome, severity) in [
+        (404, "", 404, "not_found", "rejected", "INFO"),
+        (403, "", 502, "storage_failure", "failed", "ERROR"),
+        (504, "", 504, "timeout", "failed", "WARNING"),
         (
             200,
             "Content-Encoding: gzip\r\n",
             422,
             "unacceptable_delivery",
+            "rejected",
+            "INFO",
         ),
     ] {
-        for request in [raw(), signed(IMAGE)] {
+        for (request, operation) in [(raw(), "raw"), (signed(IMAGE), "image")] {
             let reply = async {
                 let mut socket = accept(&storage, "/private-media/photo.jpg").await;
                 let response = format!(
@@ -160,10 +184,46 @@ async fn maps_pre_header_failures_without_exposing_storage_details() {
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             };
-            let (_, response) = tokio::join!(reply, server.handle(request, before_expiry()));
+            let (_, response) = tokio::join!(reply, get(&mut sender, request));
             assert_eq!(response.status(), expected);
             assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
-            assert_eq!(bytes(response).await, format!(r#"{{"error":"{code}"}}"#));
+            let body = response.collect().await.unwrap().to_bytes();
+            assert_eq!(body, format!(r#"{{"error":"{code}"}}"#));
+
+            let record = logs.take();
+            assert_eq!(record["severity"], severity);
+            assert_eq!(record["operation"], operation);
+            assert_eq!(record["outcome"], outcome);
+            let reason = match expected {
+                504 => "storage_timeout",
+                422 => "unsupported_encoding",
+                _ => code,
+            };
+            assert_eq!(record["reason"], reason);
+            if operation == "raw" {
+                assert_eq!(record["storage_reads"], 1);
+                assert!(record.get("body_wait_ms").is_none());
+            } else {
+                assert!(record["download_ms"].is_number());
+                assert!(record.get("input_bytes").is_none());
+                assert!(record.get("processing_ms").is_none());
+            }
+
+            assert_eq!(record["httpRequest"]["status"], expected);
+            assert_eq!(record["response_bytes"], body.len());
+            let serialized = record.to_string();
+            for value in [
+                "Private",
+                "private-media",
+                "secret",
+                "photo.jpg",
+                "Signature",
+                "cGhvdG8uanBn",
+            ] {
+                assert!(!serialized.contains(value));
+            }
         }
     }
+
+    logs.assert_empty();
 }

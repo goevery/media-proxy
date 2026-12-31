@@ -10,6 +10,7 @@ enum {
     MEDIA_INVALID_IMAGE = 1,
     MEDIA_LIMIT_EXCEEDED = 2,
     MEDIA_FAILED = 3,
+    MEDIA_UNSUPPORTED_FORMAT = 4,
 };
 
 enum {
@@ -17,6 +18,11 @@ enum {
     MEDIA_PNG = 2,
     MEDIA_WEBP = 3,
     MEDIA_AVIF = 4,
+    MEDIA_HEIC = 5,
+    MEDIA_GIF = 6,
+    MEDIA_TIFF = 7,
+    MEDIA_JXL = 8,
+    MEDIA_SVG = 9,
 };
 
 typedef struct {
@@ -32,6 +38,7 @@ typedef struct {
 typedef struct {
     void *context;
     bool (*write)(void *context, const uint8_t *data, size_t length);
+    int input_format;
     uint32_t width;
     uint32_t height;
 } MediaOutput;

@@ -1,4 +1,5 @@
 use crate::delivery::{DeliveryRequest, ParseError};
+use crate::logging::{ImageMeasurements, Logger, RequestLog};
 use crate::signed_url::Verifier;
 use crate::{gcs, image, raw};
 use h2::{Reason, SendStream, server::SendResponse};
@@ -13,6 +14,7 @@ use std::{
     collections::HashMap,
     future::poll_fn,
     sync::Arc,
+    task::Poll,
     time::{Duration, SystemTime},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -24,13 +26,14 @@ use tokio::time::{Instant, sleep_until, timeout};
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(9);
 const WRITE_INACTIVITY: Duration = Duration::from_secs(30);
 
-pub(crate) type Body = UnsyncBoxBody<Bytes, &'static str>;
+pub(crate) type Body = UnsyncBoxBody<Bytes, gcs::Error>;
 pub(crate) type DeliveryResult = Result<Response<Body>, HttpError>;
 
 /// Internal response extension for writes that share an absolute deadline.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteDeadline(pub(crate) Instant);
 
+#[derive(Debug)]
 pub(crate) enum HttpError {
     InvalidPath,
     Forbidden,
@@ -38,10 +41,30 @@ pub(crate) enum HttpError {
     MethodNotAllowed,
     Unsatisfiable { size: u64 },
     Unacceptable,
+    UnsupportedEncoding,
+    UnsupportedFormat,
+    InputTooLarge,
+    InvalidImage,
+    ImageLimit,
+    OutputTooLarge,
+    Processing,
     Internal,
     Storage,
-    Overloaded,
-    Timeout,
+    RawFull,
+    QueueFull,
+    QueueTimeout,
+    StorageTimeout,
+    TransformationDeadline,
+}
+
+/// The response could not be sent in full, even if headers were committed.
+pub(crate) enum StreamError {
+    PeerReset,
+    Transport,
+    Storage,
+    StorageTimeout,
+    WriteTimeout,
+    TransformationDeadline,
 }
 
 pub(crate) struct Server {
@@ -50,6 +73,7 @@ pub(crate) struct Server {
     storage: gcs::Client,
     raw: raw::Handler,
     image: image::Handler,
+    log: Logger,
 }
 
 /// Only the HTTP layer can construct this after verifying and parsing the same request.
@@ -75,6 +99,7 @@ impl Server {
         storage: gcs::Client,
         raw: raw::Handler,
         image: image::Handler,
+        log: Logger,
     ) -> Self {
         Self {
             verifier,
@@ -82,6 +107,7 @@ impl Server {
             storage,
             raw,
             image,
+            log,
         }
     }
 
@@ -103,6 +129,7 @@ impl Server {
             };
 
             let server = Arc::clone(&self);
+            let log = self.log.clone();
             let mut stop = shutdown.subscribe();
             tokio::spawn(async move {
                 if server
@@ -110,7 +137,7 @@ impl Server {
                     .await
                     .is_err()
                 {
-                    println!(r#"{{"severity":"WARNING","message":"HTTP connection failed"}}"#);
+                    log.connection_failed();
                 }
             });
         }
@@ -160,47 +187,81 @@ impl Server {
             };
 
             let (request, reply) = incoming?;
-            tokio::spawn(Arc::clone(&self).serve_stream(request, reply, now()));
+            let now = now();
+            let mut log = RequestLog::start(request.method(), request.headers());
+            let server = Arc::clone(&self);
+
+            tokio::spawn(async move {
+                let result = server.serve_stream(request, reply, now, &mut log).await;
+                server.log.request(log, result);
+            });
         }
     }
 
     async fn serve_stream(
-        self: Arc<Self>,
+        &self,
         request: Request<h2::RecvStream>,
         mut reply: SendResponse<Bytes>,
         now: SystemTime,
-    ) -> Result<(), h2::Error> {
+        log: &mut RequestLog,
+    ) -> Result<(), StreamError> {
+        // Prefer an observed cancellation over a response ready in the same poll.
         let response = tokio::select! {
-            _ = poll_fn(|cx| reply.poll_reset(cx)) => return Ok(()),
-            response = self.handle(request, now) => response,
+            biased;
+            reset = poll_fn(|cx| reply.poll_reset(cx)) => return Err(StreamError::reset(reset.ok())),
+            response = self.respond(request, now, log) => response,
         };
+
         let (mut head, body) = response.into_parts();
         let deadline = head.extensions.remove::<WriteDeadline>();
         let date = httpdate::fmt_http_date(SystemTime::now());
         head.headers
             .insert(DATE, HeaderValue::from_str(&date).expect("valid HTTP date"));
 
+        let status = head.status;
         let empty = body.is_end_stream();
         let stream = reply.send_response(Response::from_parts(head, ()), empty)?;
+        log.headers_sent(status);
         if empty {
             return Ok(());
         }
 
-        write_body(stream, body, deadline).await
+        write_body(stream, body, deadline, log).await
     }
 
-    async fn handle<B>(&self, request: Request<B>, now: SystemTime) -> Response<Body> {
+    async fn respond<B>(
+        &self,
+        request: Request<B>,
+        now: SystemTime,
+        log: &mut RequestLog,
+    ) -> Response<Body> {
         let result = match self.authorize(&request, now) {
-            Ok(delivery) if delivery.request().is_raw() => {
-                self.raw
-                    .serve(delivery, request.headers(), &self.storage)
-                    .await
-            }
-            Ok(delivery) => self.image.serve(delivery, &self.storage).await,
+            Ok(delivery) => match delivery.request().transformation {
+                None => {
+                    let reads = log.storage_reads.insert(0);
+                    self.raw
+                        .serve(delivery, request.headers(), &self.storage, reads)
+                        .await
+                }
+                Some(transformation) => {
+                    let measurements = log
+                        .image
+                        .insert(ImageMeasurements::new(transformation.format));
+                    self.image
+                        .serve(delivery, &self.storage, measurements)
+                        .await
+                }
+            },
             Err(error) => Err(error),
         };
 
-        let mut response = result.unwrap_or_else(|error| error.response(request.method()));
+        let mut response = result.unwrap_or_else(|error| {
+            let (response, reason) = error.response(request.method());
+            log.error_reason = Some(reason);
+
+            response
+        });
+
         let headers = response.headers_mut();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
         headers.insert(VARY, HeaderValue::from_static("Origin"));
@@ -247,50 +308,98 @@ async fn write_body(
     mut stream: SendStream<Bytes>,
     mut body: Body,
     deadline: Option<WriteDeadline>,
-) -> Result<(), h2::Error> {
+    log: &mut RequestLog,
+) -> Result<(), StreamError> {
     loop {
         // Waiting for storage is not client inactivity. A reset still cancels
         // the pending read and drops the body's admission permit immediately.
         let frame = tokio::select! {
-            _ = poll_fn(|cx| stream.poll_reset(cx)) => return Ok(()),
-            frame = body.frame() => frame,
+            biased;
+            reset = poll_fn(|cx| stream.poll_reset(cx)) => return Err(StreamError::reset(reset.ok())),
+            frame = log.body_wait.wait(body.frame()) => frame,
         };
         let mut data = match frame {
-            None => return stream.send_data(Bytes::new(), true),
-            Some(Ok(frame)) => frame.into_data().expect("origin bodies only emit data"),
-            Some(Err(_)) => {
-                stream.send_reset(Reason::INTERNAL_ERROR);
+            None => {
+                stream.send_data(Bytes::new(), true)?;
+
                 return Ok(());
+            }
+            Some(Ok(frame)) => frame.into_data().expect("origin bodies only emit data"),
+            Some(Err(error)) => {
+                stream.send_reset(Reason::INTERNAL_ERROR);
+
+                return Err(match error {
+                    gcs::Error::Timeout => StreamError::StorageTimeout,
+                    _ => StreamError::Storage,
+                });
             }
         };
 
-        // Partial writes renew Raw's inactivity timer, never an image deadline.
         stream.reserve_capacity(data.len());
         while !data.is_empty() {
-            let until = match deadline {
-                Some(WriteDeadline(at)) => at,
-                None => Instant::now() + WRITE_INACTIVITY,
-            };
-            let capacity = tokio::select! {
-                biased;
-                _ = sleep_until(until) => {
-                    stream.send_reset(Reason::CANCEL);
-                    return Ok(());
-                }
-                capacity = poll_fn(|cx| stream.poll_capacity(cx)) => capacity,
-            };
-            let Some(available) = capacity else {
-                return Ok(());
-            };
+            let capacity = write_capacity(&mut stream, deadline, log).await?;
+            let size = capacity.min(data.len());
+            stream.send_data(data.split_to(size), false)?;
+            log.response_bytes += size as u64;
+        }
+    }
+}
 
-            let chunk = data.split_to(available?.min(data.len()));
-            stream.send_data(chunk, false)?;
+async fn write_capacity(
+    stream: &mut SendStream<Bytes>,
+    deadline: Option<WriteDeadline>,
+    log: &mut RequestLog,
+) -> Result<usize, StreamError> {
+    // Partial writes renew Raw's inactivity timer, never an image deadline.
+    let until = match deadline {
+        Some(WriteDeadline(at)) => at,
+        None => Instant::now() + WRITE_INACTIVITY,
+    };
+    let capacity = poll_fn(|cx| match stream.poll_capacity(cx) {
+        Poll::Ready(Some(available)) => Poll::Ready(available.map_err(StreamError::from)),
+        // A closed send side yields no capacity. Check whether the peer cancelled.
+        Poll::Ready(None) => Poll::Ready(Err(match stream.poll_reset(cx) {
+            Poll::Ready(reset) => StreamError::reset(reset.ok()),
+            Poll::Pending => StreamError::Transport,
+        })),
+        Poll::Pending => Poll::Pending,
+    });
+
+    tokio::select! {
+        biased;
+        _ = sleep_until(until) => {
+            stream.send_reset(Reason::CANCEL);
+            Err(if deadline.is_some() {
+                StreamError::TransformationDeadline
+            } else {
+                StreamError::WriteTimeout
+            })
+        }
+        result = log.write_wait.wait(capacity) => result,
+    }
+}
+
+impl StreamError {
+    fn reset(reason: Option<Reason>) -> Self {
+        match reason {
+            Some(Reason::CANCEL | Reason::NO_ERROR) => Self::PeerReset,
+            _ => Self::Transport,
+        }
+    }
+}
+
+impl From<h2::Error> for StreamError {
+    fn from(error: h2::Error) -> Self {
+        if error.is_remote() && error.is_reset() {
+            Self::reset(error.reason())
+        } else {
+            Self::Transport
         }
     }
 }
 
 impl HttpError {
-    fn response(self, method: &Method) -> Response<Body> {
+    fn response(self, method: &Method) -> (Response<Body>, &'static str) {
         let (status, code) = match self {
             Self::InvalidPath => (StatusCode::BAD_REQUEST, "invalid_path"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
@@ -299,11 +408,39 @@ impl HttpError {
             Self::Unsatisfiable { .. } => {
                 (StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable")
             }
-            Self::Unacceptable => (StatusCode::UNPROCESSABLE_ENTITY, "unacceptable_delivery"),
+            Self::Unacceptable
+            | Self::UnsupportedEncoding
+            | Self::UnsupportedFormat
+            | Self::InputTooLarge
+            | Self::InvalidImage
+            | Self::ImageLimit
+            | Self::OutputTooLarge
+            | Self::Processing => (StatusCode::UNPROCESSABLE_ENTITY, "unacceptable_delivery"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             Self::Storage => (StatusCode::BAD_GATEWAY, "storage_failure"),
-            Self::Overloaded => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
-            Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+            Self::RawFull | Self::QueueFull | Self::QueueTimeout => {
+                (StatusCode::SERVICE_UNAVAILABLE, "overloaded")
+            }
+            Self::StorageTimeout | Self::TransformationDeadline => {
+                (StatusCode::GATEWAY_TIMEOUT, "timeout")
+            }
+        };
+
+        // Keep operational distinctions out of public HTTP error bodies.
+        let reason = match self {
+            Self::UnsupportedEncoding => "unsupported_encoding",
+            Self::UnsupportedFormat => "unsupported_format",
+            Self::InputTooLarge => "input_too_large",
+            Self::InvalidImage => "invalid_image",
+            Self::ImageLimit => "image_limit_exceeded",
+            Self::OutputTooLarge => "output_too_large",
+            Self::Processing => "processing_failure",
+            Self::RawFull => "raw_capacity_exhausted",
+            Self::QueueFull => "queue_full",
+            Self::QueueTimeout => "queue_timeout",
+            Self::StorageTimeout => "storage_timeout",
+            Self::TransformationDeadline => "transformation_deadline",
+            _ => code,
         };
 
         let mut response = Response::builder()
@@ -330,9 +467,11 @@ impl HttpError {
             response = response.header(CONTENT_LENGTH, bytes.len());
         }
 
-        response
+        let response = response
             .body(full_body(bytes))
-            .expect("error headers are valid")
+            .expect("error headers are valid");
+
+        (response, reason)
     }
 }
 
@@ -340,8 +479,9 @@ impl From<gcs::Error> for HttpError {
     fn from(error: gcs::Error) -> Self {
         match error {
             gcs::Error::NotFound => Self::NotFound,
-            gcs::Error::TooLarge | gcs::Error::UnsupportedEncoding => Self::Unacceptable,
-            gcs::Error::Timeout => Self::Timeout,
+            gcs::Error::TooLarge => Self::InputTooLarge,
+            gcs::Error::UnsupportedEncoding => Self::UnsupportedEncoding,
+            gcs::Error::Timeout => Self::StorageTimeout,
             gcs::Error::Upstream | gcs::Error::Unsatisfiable { .. } => Self::Storage,
         }
     }

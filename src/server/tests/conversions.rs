@@ -61,7 +61,7 @@ async fn to_avif() {
 
 #[tokio::test]
 async fn bmp_and_ico_are_raw_only_even_when_the_icon_contains_a_valid_png() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(server, 65535).await;
 
     for data in [
@@ -77,6 +77,9 @@ async fn bmp_and_ico_are_raw_only_even_when_the_icon_contains_a_valid_png() {
             response.collect().await.unwrap().to_bytes(),
             r#"{"error":"unacceptable_delivery"}"#
         );
+        let rejection = logs.take();
+        assert_eq!(rejection["reason"], "unsupported_format");
+        assert!(rejection.get("input_format").is_none());
 
         let (_, response) = tokio::join!(
             object(&storage, PATH, data.len(), data),
@@ -84,6 +87,7 @@ async fn bmp_and_ico_are_raw_only_even_when_the_icon_contains_a_valid_png() {
         );
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.collect().await.unwrap().to_bytes(), data);
+        assert_eq!(logs.take()["operation"], "raw");
     }
 }
 
@@ -123,7 +127,7 @@ async fn rejects_svg_without_dimensions_and_unsafe_vectors() {
 }
 
 async fn check_output(format: ImageFormat, name: &str, extension: &str) {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(server, 65535).await;
 
     for &(source, input) in INPUTS {
@@ -159,6 +163,24 @@ async fn check_output(format: ImageFormat, name: &str, extension: &str) {
             assert_eq!(head.headers[CONTENT_LENGTH], data.len().to_string());
             assert_eq!(head.headers["x-result-width"], width.to_string());
             assert_eq!(head.headers["x-result-height"], height.to_string());
+
+            let record = logs.take();
+            assert_eq!(
+                record["input_format"],
+                source.split_whitespace().last().unwrap(),
+                "{case}"
+            );
+            assert_eq!(record["input_bytes"], input.len());
+            assert_eq!(record["output_format"], name);
+            assert_eq!(record["result_width"], width);
+            assert_eq!(record["result_height"], height);
+            assert_eq!(record["response_bytes"], data.len());
+            assert_eq!(record["queue_ms"], 0.0);
+            assert!(record["download_ms"].is_number());
+            assert!(record["processing_ms"].is_number());
+            assert!(record.get("body_wait_ms").is_none());
+            assert!(record.get("storage_reads").is_none());
+            logs.assert_empty();
 
             if format == ImageFormat::WebP {
                 let webp = image_webp::WebPDecoder::new(Cursor::new(&data)).unwrap();

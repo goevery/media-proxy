@@ -13,10 +13,10 @@ typedef struct {
     size_t length;
 } Buffer;
 
-int decode(Buffer input, const MediaOptions *options, VipsImage **image);
+int decode(Buffer input, const MediaOptions *options, VipsImage **image, int *format);
 int check_dimensions(uint32_t width, uint32_t height, const MediaOptions *options);
 int load_png(Buffer input, const MediaOptions *options, VipsImage **image);
-int load_heif(Buffer input, const MediaOptions *options, VipsImage **image);
+int load_heif(Buffer input, const MediaOptions *options, VipsImage **image, int *format);
 int render_svg(Buffer input, const MediaOptions *options, VipsImage **image);
 
 bool valid_jpeg(Buffer input);

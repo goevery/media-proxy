@@ -164,7 +164,7 @@ async fn h2c_flow_control_stops_downloads_and_reset_releases_capacity() {
 
 #[tokio::test]
 async fn h2c_zero_window_times_out_only_the_stalled_stream_and_frees_the_slot() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(Arc::clone(&server), 0).await;
     let (mut socket, response) = tokio::join!(
         object(&storage, "/private-media/photo.jpg", 8192, &[1; 4096]),
@@ -178,7 +178,15 @@ async fn h2c_zero_window_times_out_only_the_stalled_stream_and_frees_the_slot() 
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Other stream activity must neither reset the timer nor get disconnected.
-    let head = || Request::head(RAW).body(()).unwrap();
+    let head = || {
+        Request::head(RAW)
+            .header(
+                "traceparent",
+                "00-105445aa7843bc8bf206b12000100000-7a2190356c3fc94b-00",
+            )
+            .body(())
+            .unwrap()
+    };
     assert_eq!(
         get(&mut sender, head()).await.status(),
         StatusCode::METHOD_NOT_ALLOWED
@@ -188,6 +196,29 @@ async fn h2c_zero_window_times_out_only_the_stalled_stream_and_frees_the_slot() 
         .unwrap();
     assert!(result.is_err());
     resume();
+
+    let rejected = logs.take();
+    assert_eq!(rejected["httpRequest"]["requestMethod"], "HEAD");
+    assert_eq!(rejected["httpRequest"]["status"], 405);
+    assert_eq!(rejected["response_bytes"], 0);
+    assert_eq!(rejected["write_wait_ms"], 0.0);
+    assert_eq!(rejected["reason"], "method_not_allowed");
+    assert_eq!(
+        rejected["logging.googleapis.com/trace"],
+        "105445aa7843bc8bf206b12000100000"
+    );
+    assert_eq!(rejected["logging.googleapis.com/trace_sampled"], false);
+
+    let stalled = logs.take();
+    assert!(stalled.get("logging.googleapis.com/trace").is_none());
+    assert_eq!(stalled["httpRequest"]["status"], 200);
+    assert_eq!(stalled["outcome"], "interrupted");
+    assert_eq!(stalled["reason"], "write_timeout");
+    assert_eq!(stalled["response_bytes"], 0);
+    assert!(stalled["write_wait_ms"].as_f64().unwrap() >= 29_999.0);
+    assert_eq!(stalled["body_wait_ms"], 0.0);
+    assert_eq!(stalled["storage_reads"], 1);
+    logs.assert_empty();
 
     let closed = timeout(Duration::from_secs(3), socket.read_u8())
         .await
@@ -206,7 +237,7 @@ async fn h2c_zero_window_times_out_only_the_stalled_stream_and_frees_the_slot() 
 
 #[tokio::test]
 async fn h2c_progress_within_one_chunk_renews_the_timeout_without_timing_storage() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(Arc::clone(&server), 1024).await;
     let (mut socket, response) = tokio::join!(
         object(&storage, "/private-media/photo.jpg", 4097, &[1; 4096]),
@@ -231,11 +262,18 @@ async fn h2c_progress_within_one_chunk_renews_the_timeout_without_timing_storage
     assert_eq!(tail.len(), 1025);
     assert_eq!(&tail[..1024], &[1; 1024]);
     assert_eq!(tail[1024], 2);
+
+    let record = logs.take();
+    assert_eq!(record["outcome"], "completed");
+    assert_eq!(record["response_bytes"], 4097);
+    assert!(record["write_wait_ms"].as_f64().unwrap() >= 60_000.0);
+    assert!(record["body_wait_ms"].as_f64().unwrap() < 1000.0);
+    logs.assert_empty();
 }
 
 #[tokio::test]
 async fn h2c_reset_cancels_an_in_flight_storage_read() {
-    let (server, storage) = origin().await;
+    let (server, storage, logs) = logged_origin().await;
     let mut sender = h2c(Arc::clone(&server), 65535).await;
     let (mut socket, response) = tokio::join!(
         object(&storage, "/private-media/photo.jpg", 8192, &[1; 4096]),
@@ -252,6 +290,9 @@ async fn h2c_reset_cancels_an_in_flight_storage_read() {
             .len(),
         4096
     );
+    pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    resume();
     drop(body);
 
     let closed = timeout(Duration::from_secs(3), socket.read_u8())
@@ -263,6 +304,14 @@ async fn h2c_reset_cancels_an_in_flight_storage_read() {
     );
     let available = server.handle(signed("/docs/Lg/raw"), before_expiry()).await;
     assert_eq!(available.status(), StatusCode::NOT_FOUND);
+
+    let record = logs.take();
+    assert_eq!(record["httpRequest"]["status"], 200);
+    assert_eq!(record["outcome"], "cancelled");
+    assert_eq!(record["reason"], "peer_reset");
+    assert!(record["body_wait_ms"].as_f64().unwrap() >= 3000.0);
+    assert_eq!(record["response_bytes"], 4096);
+    logs.assert_empty();
 }
 
 #[tokio::test]
@@ -300,7 +349,7 @@ async fn interrupted_stream_fails_without_an_error_trailer_and_releases_capacity
     drop(socket);
     assert_eq!(
         body.frame().await.unwrap().unwrap_err(),
-        "storage stream interrupted"
+        gcs::Error::Upstream
     );
     assert!(body.frame().await.is_none());
     let result = server.handle(signed("/docs/Lg/raw"), before_expiry()).await;

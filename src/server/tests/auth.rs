@@ -135,7 +135,7 @@ async fn verifies_before_parsing_resolving_or_contacting_storage() {
 
 #[test]
 fn checks_expiry_at_the_start_of_each_request() {
-    let server = server("http://127.0.0.1:0");
+    let (server, _) = server("http://127.0.0.1:0");
     let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(EXPIRES);
     assert!(
         server
@@ -152,7 +152,7 @@ fn checks_expiry_at_the_start_of_each_request() {
 
 #[tokio::test]
 async fn only_get_is_supported() {
-    let server = server("http://127.0.0.1:0");
+    let (server, _) = server("http://127.0.0.1:0");
     for method in [Method::HEAD, Method::POST, Method::OPTIONS] {
         let request = Request::builder()
             .method(&method)
@@ -175,8 +175,9 @@ async fn rejects_http1_instead_of_negotiating_a_fallback() {
         .unwrap();
     client.shutdown().await.unwrap();
 
+    let (server, _) = server("http://127.0.0.1:0");
     assert!(
-        server("http://127.0.0.1:0")
+        server
             .serve_connection(stream, before_expiry, std::future::pending::<()>())
             .await
             .is_err()
