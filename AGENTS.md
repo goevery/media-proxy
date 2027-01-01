@@ -26,7 +26,7 @@ Expose only what callers need and make the dependencies behind that API explicit
 
 Update each affected document in the same change, writing for its audience.
 
-- `README.md` — Keep user-facing setup, public HTTP API, and configuration concise and self-contained. Verify examples, responses, and defaults against the implementation. Label planned behavior explicitly. Don’t link to internal documents.
+- `README.md` — Write for operators deploying the published image and developers issuing Signed URLs. Lead with what recipients can do. Use one example from Cloud Run and the recommended Cloud CDN setup through signing and verifying a Delivery. Keep Terraform excerpts focused and state what readers must supply. Verify examples, responses and defaults against the release. Keep build instructions, implementation details and internal links out.
 - `AGENTS.md` — Update when engineering principles, verification practices, or repository workflows change. Keep guidance technical and high-level. Leave implementation details in the code and product requirements in `spec.md`.
 - `spec.md` — Maintain the internal Delivery contract. Update it when agreed scope, behavior, constraints, or acceptance criteria change. Flag implementation gaps rather than rewriting requirements to match the code.
 
