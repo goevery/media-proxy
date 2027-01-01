@@ -26,21 +26,23 @@ Expose only what callers need and make the dependencies behind that API explicit
 
 Update each affected document in the same change, writing for its audience.
 
-- `README.md` — Write top down for operators and app developers. Introduce the proxy, show a concrete Delivery, then cover deployment, signing and the HTTP API. Use partial Terraform examples to highlight Cloud Run and Cloud CDN settings specific to the proxy. Leave infrastructure provisioning and secret management workflows to the reader. Verify examples, responses and defaults against the release. Omit build instructions, implementation details and internal links.
-- `AGENTS.md` — Update when engineering principles, verification practices, or repository workflows change. Keep guidance technical and high-level. Leave implementation details in the code and product requirements in `spec.md`.
-- `spec.md` — Maintain the internal Delivery contract. Update it when agreed scope, behavior, constraints, or acceptance criteria change. Flag implementation gaps rather than rewriting requirements to match the code.
+Write `README.md` for **Adopters**, people who use the proxy in their own products. Start with what they can do, then use practical examples to introduce details as they become relevant. Explain why choices matter and verify examples and behavior against the release.
+
+Update `AGENTS.md` when engineering principles, verification practices, or repository workflows change. Keep guidance technical and high-level. Leave implementation details in the code.
 
 ## Verification
 
 Keep tests beside the code they exercise. Reserve `test/` for shared fixtures and integration tests. Pass time explicitly to time-dependent rules so tests can exercise expiration boundaries with a fixed clock.
 
-Check code changes with rustfmt, Clippy, and Cargo tests. Verify release builds after native or build changes. Test Image Transformations with real codecs and compare decoded results. Follow the release criteria in `spec.md`.
+Check code changes with rustfmt, Clippy, and Cargo tests. Verify release builds after native or build changes. Check Signed URL interoperability against independent test vectors. Test every supported image conversion in the release container with real codecs and compare decoded results. Treat missing codecs as failures.
+
+Before finalizing production defaults, benchmark image quality, output size, latency, memory, thread counts and burst behavior under deployment limits.
 
 For container or CI changes, run the build and smoke-test steps in `.github/workflows/ci.yaml` with Buildah and Podman. Keep pull requests credential-free. Only trusted pushes to `main` may access the private registry cache, and only dependency stages belong there.
 
 Keep routine tests offline. Obtain explicit user approval before testing against live cloud services, then capture reproducible findings in regression tests.
 
-Before implementing media delivery, complete the infrastructure proof of concept in `spec.md`. Manage all PoC infrastructure changes through Terraform in `every-media-proxy-poc`. On any failure, stop and report it without attempting a workaround.
+Manage all proof-of-concept infrastructure changes through Terraform in `every-media-proxy-poc`. On any failure, stop and report it without attempting a workaround.
 
 ## Git and GitHub
 
