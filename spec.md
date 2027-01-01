@@ -291,6 +291,7 @@ Verify each behavior independently. If the deployment cannot support independent
 
 ### Release criteria
 
+- Publish only the tested `linux/amd64` image for the GitHub release commit and Cargo version. Keep version tags immutable. If the verified image is unavailable, fail publication rather than rebuilding or substituting another commit. Publishing does not deploy the proxy.
 - Publish runnable Signing Application examples and interoperability vectors. Test canonical paths, distinct object names, full and prefix scope, expired and tampered URLs, and denial before Delivery parsing or storage access.
 - Exercise the HTTP contract for Raw and transformed Deliveries, including presentation, ranges, validators, generation changes, streaming interruptions, backpressure, deadlines, queue saturation and log privacy.
 - Test the distributable container against every input/output pair for the supported phase. Missing codecs fail verification rather than skipping tests. Use distinct frames and pages to verify the selected pixels and static output. Include malformed and over-limit inputs.

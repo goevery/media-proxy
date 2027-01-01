@@ -45,3 +45,5 @@ Before implementing media delivery, complete the infrastructure proof of concept
 ## Git and GitHub
 
 Follow Conventional Commits and use `gh` to manage issues and pull requests. Track specs and tickets in GitHub Issues with native sub-issues and blocking dependencies. During triage, exclude external pull requests and use the canonical role names in `.agents/skills/triage/SKILL.md` as labels.
+
+Release Please manages Cargo versions, the changelog and GitHub releases. Merge its release PR to publish. Promote only the image verified on `main` for the released commit and version. Keep publishing separate from building and deployment; retry failed publication from the saved image rather than rebuilding.

@@ -55,7 +55,20 @@ buildah build --layers -t media-proxy .
 
 CI also checks that the production image rejects unsigned requests over h2c
 and exits cleanly on `SIGTERM`. These checks need no Google Cloud credentials.
-CI does not publish release images.
+
+## Release images
+
+CI publishes the tested `linux/amd64` image under the GitHub release tag.
+The first release is planned as `v0.1.0`. Once published, pull it with:
+
+```sh
+podman pull us-docker.pkg.dev/every-oss/media-proxy/media-proxy:v0.1.0
+```
+
+Release tags are immutable. There is no `latest` tag. Publishing an image
+does not deploy it to Cloud Run.
+
+## Run the container
 
 The image listens on `0.0.0.0:8080`. On Cloud Run, set the container port to
 `8080`, name it `h2c`, and use the default TCP startup probe. Supply `PUBLIC_HOST`,

@@ -5,6 +5,8 @@ on:
     branches: [main]
   push:
     branches: [main]
+  release:
+    types: [published]
 
 permissions: {}
 
@@ -91,3 +93,91 @@ jobs:
           buildah build --layers --target ci-dependencies --cache-from "$CACHE" --cache-to "$CACHE" .
       - *verify
       - *smoke
+      - name: Save the tested image
+        id: image
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --offline --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          buildah push localhost/media-proxy:ci oci-archive:media-proxy.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: media-proxy-${{ steps.image.outputs.tag }}
+          path: media-proxy.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  release-please:
+    needs: main
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: Iv23lib8frmI0Qkdov6x # goevery-release-please
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      # Release Please reads the current branch, even on a rerun of an older commit.
+      - name: Check the current main commit
+        id: main
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '"sha=" + .object.sha' >> "$GITHUB_OUTPUT"
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
+        if: steps.main.outputs.sha == github.sha
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+  publish:
+    if: >-
+      github.repository == 'goevery/media-proxy' && github.event_name == 'release' &&
+      github.actor == 'goevery-release-please[bot]' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    environment: publish
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the tested image for the released commit and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          run_id=$(gh run list --workflow ci.yaml --event push --branch main \
+            --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -z "$run_id" ]]; then
+            echo 'No main build found for the release commit.' >&2
+            exit 1
+          fi
+
+          # The release event can arrive before the originating run finishes.
+          gh run watch "$run_id" --exit-status --compact
+          gh run download "$run_id" --name "media-proxy-$GITHUB_REF_NAME"
+      - id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: every-oss
+          workload_identity_provider: projects/673681396126/locations/global/workloadIdentityPools/continuous-integration/providers/delivery
+          service_account: media-proxy-publisher@every-oss.iam.gserviceaccount.com
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Publish the versioned image
+        env:
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          IMAGE: us-docker.pkg.dev/every-oss/media-proxy/media-proxy
+        run: |
+          set -euo pipefail
+          printf '%s' "$ACCESS_TOKEN" | skopeo login -u oauth2accesstoken --password-stdin us-docker.pkg.dev
+          unset ACCESS_TOKEN
+          skopeo copy --preserve-digests --retry-times 3 oci-archive:media-proxy.tar "docker://$IMAGE:$GITHUB_REF_NAME"
