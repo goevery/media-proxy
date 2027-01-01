@@ -26,7 +26,7 @@ Expose only what callers need and make the dependencies behind that API explicit
 
 Update each affected document in the same change, writing for its audience.
 
-- `README.md` — Write for operators deploying the published image and developers issuing Signed URLs. Lead with what recipients can do. Use one example from Cloud Run and the recommended Cloud CDN setup through signing and verifying a Delivery. Keep Terraform excerpts focused and state what readers must supply. Verify examples, responses and defaults against the release. Keep build instructions, implementation details and internal links out.
+- `README.md` — Write top down for operators and app developers. Introduce the proxy, show a concrete Delivery, then cover deployment, signing and the HTTP API. Use partial Terraform examples to highlight Cloud Run and Cloud CDN settings specific to the proxy. Leave infrastructure provisioning and secret management workflows to the reader. Verify examples, responses and defaults against the release. Omit build instructions, implementation details and internal links.
 - `AGENTS.md` — Update when engineering principles, verification practices, or repository workflows change. Keep guidance technical and high-level. Leave implementation details in the code and product requirements in `spec.md`.
 - `spec.md` — Maintain the internal Delivery contract. Update it when agreed scope, behavior, constraints, or acceptance criteria change. Flag implementation gaps rather than rewriting requirements to match the code.
 

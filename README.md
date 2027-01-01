@@ -1,160 +1,192 @@
 # GoEvery Media Proxy
 
-**GoEvery Media Proxy** is a lightweight server for streaming private media and
-transforming images on the fly. It runs on Cloud Run and serves files from
-Google Cloud Storage through Cloud CDN.
+GoEvery Media Proxy is a lightweight server for streaming private media and
+transforming images on the fly.
 
-You can replace download endpoints and thumbnail generation jobs with a few
-lines of URL-signing code. If you redesign your site and need new image sizes,
-change the URLs you sign instead of reprocessing your entire image library.
-
-[Deploy the container](#deploy-the-container) · [Configure Cloud CDN](#configure-cloud-cdn) · [Sign a URL](#sign-a-url) · [Delivery reference](#delivery-reference)
-
-## Features
-
-| Feature | What you can do |
-| --- | --- |
-| **Private delivery** | Issue expiring links for a single file, a specific preview or a URL prefix. Keep your buckets private. |
-| **Image transformations** | Resize and convert nine input formats to JPEG, PNG, WebP or AVIF. Correct orientation, strip metadata and preserve transparency where the format supports it. |
-| **Media streaming** | Let users seek through video and audio or resume large downloads with HTTP byte ranges. |
-| **Downloads** | Serve files unchanged, choose between inline display and download, and set a filename without renaming the object in storage. |
+The proxy is opinionated about [deployment](#deployment). It runs on Cloud Run,
+reads files from private Google Cloud Storage buckets and uses Cloud CDN's native
+Signed URLs to control access. This is the only architecture we support. Other
+setups may not work.
 
 ## How it works
 
-Your app checks access and signs a URL. Use it in an `<img>`, `<video>` or
-`<audio>` tag, or share it as a download link.
+Suppose you want to share a preview of `photo.jpg` for five minutes. Your app
+checks the user's permissions and creates a [Cloud CDN Signed URL](https://docs.cloud.google.com/cdn/docs/using-signed-urls)
+for the preview. Anyone with the link can view it until it expires.
 
-Cloud CDN checks the signature before serving a cached file. On a cache miss,
-the proxy verifies the link, reads the file from your bucket and applies any
-requested image transformations. Two users with different Signed URLs for the
-same preview can share one cached copy.
+**Before signing**, the URL describes the preview:
 
-## Deploy the container
-
-Use the published image `us-docker.pkg.dev/every-oss/media-proxy/media-proxy:v0.1.0`
-on Cloud Run. Pin a [release](https://github.com/goevery/media-proxy/releases) tag
-or image digest. There is no `latest` tag.
-
-Add the Terraform excerpts to the same module. They use `hashicorp/google`
-8.12.0 and cover Cloud Run, the CDN backend and a URL map. You supply the
-private bucket, IAM grants and HTTPS frontend. Configure the provider for
-`var.project_id` and enable the Cloud Run, Compute Engine, Secret Manager, IAM
-and Cloud Storage APIs.
-
-### Prepare access and signing keys
-
-1. Choose a dedicated hostname such as `media.example.com`. Set `var.bucket_name`
-   to the private bucket's name without `gs://`.
-2. Create a `media-proxy` service account. Grant it `storage.objects.get` on the
-   objects it serves. The predefined `roles/storage.objectViewer` role on the
-   bucket also grants listing, which the proxy doesn't need.
-3. Create a Secret Manager secret named `media-signing-keys`. Grant the service
-   account `roles/secretmanager.secretAccessor` on that secret. Give your
-   server-side signing app access to the same key.
-4. Generate 16 random bytes once and encode them as padded Base64URL. Supply
-   the encoded value as `var.cdn_key` through your secret store. Cloud CDN takes
-   the key and its name as separate fields. The proxy expects `name:key`.
-
-Protect Terraform state, plans and backups. The Google provider stores the CDN
-key in state even with `sensitive = true`. Anyone with that key can sign links
-for **all** configured buckets.
-
-```hcl
-variable "project_id" { type = string }
-variable "bucket_name" { type = string }
-variable "cdn_key" {
-  type      = string
-  sensitive = true
-}
-
-resource "google_secret_manager_secret_version" "media" {
-  secret      = "projects/${var.project_id}/secrets/media-signing-keys"
-  secret_data = "media-v1:${var.cdn_key}"
-}
+```text
+https://media.example.com/photos/cGhvdG8uanBn/image/width:320,format:webp
 ```
 
-### Configure Cloud Run
+- `media.example.com` is your **media domain**, the public hostname your app
+  uses for Signed URLs.
+- `photos` is a **Bucket Alias**, a short name you choose for a private Cloud
+  Storage bucket.
+- `cGhvdG8uanBn` is `photo.jpg` encoded as unpadded Base64URL. This keeps the
+  object name in one path segment even if it contains slashes.
+- `image/width:320,format:webp` requests a WebP preview up to 320 pixels wide.
 
-Set the container port to `8080` and name it `h2c`. The image listens on
-`0.0.0.0:8080` and requires [HTTP/2 to the container](https://docs.cloud.google.com/run/docs/configuring/http2).
-Keep Cloud Run's default TCP startup probe. The proxy has no HTTP health endpoint.
+**After signing**, the URL includes the expiration time (`Expires`), the signing
+key’s name (`KeyName`) and the signature (`Signature`):
 
-Restrict internet traffic to the load balancer and disable the default `run.app`
-URL. Disable the Invoker IAM check so the load balancer can reach Cloud Run.
-Cloud CDN can forward unsigned requests, so the proxy checks the signature
-before reading any file.
+```text
+https://media.example.com/photos/cGhvdG8uanBn/image/width:320,format:webp?Expires=1700000300&KeyName=media-v1&Signature=DDm3HgKmJ9iwgazzF2vVR7Xw4s0=
+```
+
+Cloud CDN verifies the signature. On a cache miss, the proxy checks it again
+and generates the preview.
+
+The **full URL** above grants access only to a WebP up to 320 pixels wide.
+[Signing the photo’s image URL prefix](#signing-a-url-prefix) lets the recipient
+request other sizes and formats, including full resolution.
+
+## Deployment
+
+Run the [published image](https://github.com/goevery/media-proxy/releases) on
+Cloud Run behind a **global external Application Load Balancer** with Cloud CDN.
+A [serverless network endpoint group (NEG)](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
+connects the load balancer to Cloud Run.
+
+```mermaid
+flowchart LR
+    Client[Client] --> CDN[Cloud CDN]
+    CDN -->|Cache miss| Run[Media Proxy<br/>Cloud Run]
+    Run --> GCS[(Cloud Storage)]
+```
+
+### Dedicated media domain
+
+GoEvery Media Proxy expects a dedicated subdomain for media delivery, such as
+`media.example.com`. Your app uses this domain for all media links, even when
+the files come from different buckets.
+
+### Bucket aliases
+
+To keep storage bucket names out of public URLs, GoEvery Media Proxy requires
+an alias for each bucket it serves. Aliases must match `[a-z][a-z0-9-]{0,62}`.
+
+In this example, `photos` points to `my-private-photos` and `docs` points to
+`my-private-docs`. The `/raw` suffix requests each file as stored.
+
+| URL before signing | Cloud Storage object |
+| --- | --- |
+| `https://media.example.com/photos/cGhvdG8uanBn/raw` | `gs://my-private-photos/photo.jpg` |
+| `https://media.example.com/docs/cmVwb3J0LnBkZg/raw` | `gs://my-private-docs/report.pdf` |
+
+### Signing keys
+
+Your app signs URLs with a secret key. Cloud CDN and the proxy [verify each
+signature](https://docs.cloud.google.com/cdn/docs/using-signed-urls#security_considerations)
+using the same key. Anyone with the key can sign links for **all configured buckets**.
+
+Create the secret in Secret Manager with Terraform:
 
 ```hcl
-resource "google_cloud_run_v2_service" "media" {
-  name                 = "media-proxy"
-  location             = "us-central1"
-  ingress              = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
-  default_uri_disabled = true
-  invoker_iam_disabled = true
+resource "google_secret_manager_secret" "signing_keys" {
+  secret_id = "media-signing-keys"
 
-  template {
-    service_account                  = "media-proxy@${var.project_id}.iam.gserviceaccount.com"
-    execution_environment            = "EXECUTION_ENVIRONMENT_GEN2"
-    max_instance_request_concurrency = 8
-
-    containers {
-      image = "us-docker.pkg.dev/every-oss/media-proxy/media-proxy:v0.1.0"
-      resources {
-        limits   = { cpu = "2", memory = "2Gi" }
-        cpu_idle = true
-      }
-      ports {
-        name           = "h2c"
-        container_port = 8080
-      }
-      env {
-        name  = "PUBLIC_HOST"
-        value = "media.example.com"
-      }
-      env {
-        name  = "BUCKET_ALIASES"
-        value = "photos:${var.bucket_name}"
-      }
-      env {
-        name = "SIGNING_KEYS"
-        value_source {
-          secret_key_ref {
-            secret  = "media-signing-keys"
-            version = google_secret_manager_secret_version.media.version
-          }
-        }
-      }
+  replication {
+    auto {
     }
   }
 }
 ```
 
-Adjust the region and hostname for your deployment. Start with the example's
-2 CPUs, 2 GiB of memory and concurrency of 8, then measure with your files.
+Add the key values outside Terraform before using the remaining examples.
+Store one to three comma-separated `name:key` pairs, such as
+`media-v1:<base64url-key>`.
+Each key is 16 random bytes encoded as padded Base64URL.
 
-| Required setting | Value |
-| --- | --- |
-| `PUBLIC_HOST` | Lowercase public hostname without scheme, port, path or trailing dot. |
-| `BUCKET_ALIASES` | One or more `alias:bucket` pairs, e.g. `photos:private-photos,docs:private-docs`. Use bare bucket names without `gs://`. |
-| `SIGNING_KEYS` | One to three `name:key` pairs. Use the same names and keys on Cloud CDN. Key names match `[A-Za-z0-9_-]{1,63}` and are case-sensitive. |
+```hcl
+# Read the existing version used by your app. Restrict access to Terraform
+# state because it contains the key values in plaintext.
+data "google_secret_manager_secret_version_access" "signing_keys" {
+  secret  = google_secret_manager_secret.signing_keys.secret_id
+  version = "1"
+}
+```
 
-Separate pairs with commas. Omit whitespace, duplicate names and trailing commas.
-Deploy a new revision to change the settings or secret version. For key rotation,
-add the new key to both the proxy and CDN before issuing links with it. Keep the
-old key on both until its links expire.
+### Cloud Run
 
-## Configure Cloud CDN
+The container requires [HTTP/2 (`h2c`)](https://docs.cloud.google.com/run/docs/configuring/http2)
+on port `8080` and all three environment variables below. Keep the default TCP
+startup probe.
 
-Use a **global external Application Load Balancer**. Connect Cloud Run through a
-serverless network endpoint group (NEG) in the service's region. Serverless NEGs
-ignore the backend `protocol` setting and don't support backend health checks.
+```hcl
+# Cloud Run request logs can include private media paths. Exclude these
+# entries from log sinks even if load balancer logging is off.
+resource "google_cloud_run_v2_service" "media" {
+  name     = "media-proxy"
+  location = "us-central1"
+
+  # Allow internal traffic, but require internet requests to go through
+  # the load balancer so Cloud CDN can check Signed URLs.
+  ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+
+  # Turn off the default run.app URL so even internal callers can't
+  # use it to bypass the load balancer.
+  default_uri_disabled = true
+
+  # Let requests reach the proxy without a Google identity token
+  # so the proxy can authorize them using Signed URLs.
+  invoker_iam_disabled = true
+
+  template {
+    # Grant this service account storage.objects.get on the objects it serves
+    # and roles/secretmanager.secretAccessor on the media-signing-keys secret.
+    service_account = "media-proxy@my-project.iam.gserviceaccount.com"
+
+    # ...
+    containers {
+      image = "us-docker.pkg.dev/every-oss/media-proxy/media-proxy:v0.1.0"
+
+      ports {
+        name           = "h2c"
+        container_port = 8080
+      }
+
+      # Use one lowercase hostname without a scheme, port or path.
+      # Serve it over HTTPS without rewriting the signed host or path.
+      env {
+        name  = "PUBLIC_HOST"
+        value = "media.example.com"
+      }
+
+      # Map aliases to bucket names using comma-separated alias:bucket pairs.
+      env {
+        name  = "BUCKET_ALIASES"
+        value = "photos:my-private-photos,docs:my-private-docs"
+      }
+
+      # Cloud Run reads the keys from Secret Manager at startup.
+      env {
+        name = "SIGNING_KEYS"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.signing_keys.secret_id
+            version = data.google_secret_manager_secret_version_access.signing_keys.version
+          }
+        }
+      }
+      # ...
+    }
+  }
+}
+```
+
+### Recommended Cloud CDN settings
 
 ```hcl
 resource "google_compute_region_network_endpoint_group" "media" {
   name                  = "media-proxy"
-  region                = google_cloud_run_v2_service.media.location
   network_endpoint_type = "SERVERLESS"
-  cloud_run { service = google_cloud_run_v2_service.media.name }
+  region                = "us-central1" # Same region as the Cloud Run service.
+
+  cloud_run {
+    service = google_cloud_run_v2_service.media.name
+  }
 }
 
 resource "google_compute_backend_service" "media" {
@@ -162,196 +194,198 @@ resource "google_compute_backend_service" "media" {
   load_balancing_scheme = "EXTERNAL_MANAGED"
   enable_cdn            = true
 
-  backend { group = google_compute_region_network_endpoint_group.media.id }
-  cdn_policy {
-    cache_mode                   = "USE_ORIGIN_HEADERS"
-    signed_url_cache_max_age_sec = 3600
-    negative_caching             = false
-    request_coalescing           = true
+  backend {
+    group = google_compute_region_network_endpoint_group.media.id
   }
-  log_config { enable = false }
+
+  cdn_policy {
+    # Respect the proxy's cache headers for unsigned requests.
+    cache_mode = "USE_ORIGIN_HEADERS"
+
+    # Cloud CDN can reuse signed responses for an hour without extending
+    # link lifetimes. Browsers still receive Cache-Control: private, no-store.
+    signed_url_cache_max_age_sec = 3600
+
+    # Avoid caching a 404 while a file is still uploading.
+    negative_caching = false
+  }
+
+  # Keep Signed URLs out of load balancer request logs.
+  log_config {
+    enable = false
+  }
+  # ...
+}
+
+# Cloud CDN needs each key's value, not a Secret Manager reference.
+locals {
+  key_pairs = split(",", data.google_secret_manager_secret_version_access.signing_keys.secret_data)
+  signing_keys = {
+    for pair in local.key_pairs : split(":", pair)[0] => split(":", pair)[1]
+  }
 }
 
 resource "google_compute_backend_service_signed_url_key" "media" {
+  # Only key names are public. Keep the values sensitive.
+  for_each = nonsensitive(toset(keys(local.signing_keys)))
+
   backend_service = google_compute_backend_service.media.name
-  name            = "media-v1"
-  key_value       = var.cdn_key
+  name            = each.key
+  key_value       = local.signing_keys[each.key]
 }
 
 resource "google_compute_url_map" "media" {
   name            = "media-proxy"
   default_service = google_compute_backend_service.media.id
+
+  # Only enable CORS if JavaScript on another origin needs to read the media.
+  # Preserve the proxy's Vary: Origin header so cached responses stay separate.
+  default_route_action {
+    cors_policy {
+      disabled          = false
+      allow_origins     = ["https://app.example.com"]
+      allow_methods     = ["GET"]
+      allow_credentials = false
+    }
+  }
+  # ...
 }
 ```
 
-### Connect your media domain
+## Signing URLs
 
-1. [Configure the HTTPS frontend](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless).
-   Attach the URL map and a certificate for `PUBLIC_HOST` to a target HTTPS proxy.
-   Route port 443 on a reserved global IP to that proxy. Avoid host and path rewrites.
-2. Run `terraform init`, review `terraform plan` and deploy with `terraform apply`.
-   Confirm the backend has its signing key before pointing DNS at the global IP.
-3. Once the certificate is active, [check your deployment](#check-your-deployment)
-   with a private test file.
+Sign the public HTTPS URL on your server. These TypeScript examples for Node.js
+use the `media-v1` key and set a five-minute expiration.
 
-### Recommended cache and privacy settings
+For `encodedKey`, pass only the padded Base64URL value after `media-v1:` in
+Secret Manager. Omit the key name, colon and any other `name:key` pairs.
 
-- **Cache freshness:** Start with one hour for signed responses. After a
-  five-minute link expires, another valid link can reuse the cached file.
-  Recipients get `Cache-Control: private, no-store`. Use a new object name for
-  each revision if recipients need the new bytes at once.
-- **Cache misses:** Leave negative caching off so a `404` before upload doesn't
-  hide a new file. Request coalescing can reduce duplicate work on concurrent
-  misses. A small video seek can still trigger a much larger CDN range fetch.
-- **Browser access:** Leave CORS off unless another site needs to read responses
-  from JavaScript. Set a URL map `cors_policy` with explicit origins, `GET` and
-  no credentials. Expose the headers your app reads, such as `ETag`,
-  `Content-Range`, `X-Result-Width` and `X-Result-Height`. Preserve `Vary: Origin`.
-- **Privacy:** Keep load balancer request logging off. Cloud Run's automatic
-  request logs can contain private media paths. Exclude them from log sinks
-  before serving private files. Keep the proxy's application logs for diagnostics.
+Node.js omits padding with `base64url`, which is correct for object names and
+filenames. The `paddedBase64Url` helper keeps the padding Cloud CDN expects on
+signatures and URL prefixes.
 
-## Sign a URL
+```typescript
+import { createHmac } from "node:crypto";
 
-Authorize the recipient in your app before you sign. Use a full URL to grant one
-Delivery, including its size, format and filename. For example, if `photos` is
-the Bucket Alias for a bucket containing `users/123.jpg`, you can sign any of
-these paths:
+function paddedBase64Url(bytes: Buffer): string {
+  return bytes.toString("base64").replaceAll("+", "-").replaceAll("/", "_");
+}
 
-| Delivery | Path to sign |
-| --- | --- |
-| The photo as stored | `/photos/dXNlcnMvMTIzLmpwZw/raw` |
-| A download named `photo.jpg` | `/photos/dXNlcnMvMTIzLmpwZw/raw/disposition:attachment,filename:cGhvdG8uanBn` |
-| A WebP preview up to 320 pixels wide | `/photos/dXNlcnMvMTIzLmpwZw/image/width:320,format:webp` |
+function signature(message: string, encodedKey: string): string {
+  const key = Buffer.from(encodedKey, "base64url");
+  return paddedBase64Url(createHmac("sha1", key).update(message).digest());
+}
 
-This Python 3 example uses the same `PUBLIC_HOST` and `SIGNING_KEYS` values as
-Cloud Run. Run it on your server. Keep keys and Signed URLs out of logs.
-
-```python
-import base64
-import hmac
-import os
-import time
-
-host = os.environ["PUBLIC_HOST"]
-keys = dict(pair.split(":", 1) for pair in os.environ["SIGNING_KEYS"].split(","))
-key_name = "media-v1"
-key = base64.urlsafe_b64decode(keys[key_name])
-
-
-def encode(data):
-    return base64.urlsafe_b64encode(data).decode("ascii")
-
-
-def sign(path, expires):
-    url = f"https://{host}{path}?Expires={expires}&KeyName={key_name}"
-    signature = encode(hmac.digest(key, url.encode(), "sha1"))
-    return f"{url}&Signature={signature}"
-
-
-obj = encode("users/123.jpg".encode()).rstrip("=")
-path = f"/photos/{obj}/image/width:320,format:webp"
-preview_url = sign(path, int(time.time()) + 300)
+function previewUrl(encodedKey: string): string {
+  const object = Buffer.from("photo.jpg").toString("base64url");
+  const url = `https://media.example.com/photos/${object}/image/width:320,format:webp`;
+  const expires = Math.floor(Date.now() / 1000) + 300;
+  const message = `${url}?Expires=${expires}&KeyName=media-v1`;
+  return `${message}&Signature=${signature(message, encodedKey)}`;
+}
 ```
 
-Send `preview_url` to the recipient as is. Anyone with the link can reuse it
-until `Expires` (Unix seconds). Allow time for playback and retries: a download
-can stop if Cloud CDN needs more bytes after the link expires.
+### Signing a URL prefix
 
-For a [prefix grant](https://docs.cloud.google.com/cdn/docs/using-signed-urls),
-sign `URLPrefix={prefix}&Expires={seconds}&KeyName={name}` instead of the full
-URL. Encode the public HTTPS prefix with **padded** Base64URL. Append those fields
-and `&Signature={signature}` to a matching URL after `?`. Matching is textual.
-A prefix ending in `/photos/dXNlcnMvMTIzLmpwZw/image/` grants **all** transformations
-of that photo, including full resolution. Sign the exact URL for a thumbnail.
+To let the recipient change the size or format, sign the prefix through
+`/image/` instead of the full URL. Reuse the helpers above:
 
-### Check your deployment
+```typescript
+function imagePrefixUrl(encodedKey: string): string {
+  const prefix = "https://media.example.com/photos/cGhvdG8uanBn/image/";
+  const encodedPrefix = paddedBase64Url(Buffer.from(prefix));
+  const expires = Math.floor(Date.now() / 1000) + 300;
+  const query = `URLPrefix=${encodedPrefix}&Expires=${expires}&KeyName=media-v1`;
+  return `${prefix}width:320,format:webp?${query}&Signature=${signature(query, encodedKey)}`;
+}
+```
 
-Put a test JPEG at `users/123.jpg` in the bucket behind `photos`. Send these
-`GET` requests over HTTPS. `curl -I` sends `HEAD`, which the proxy rejects.
+## Serving media
 
-| Request | Expected response |
+Your app can show a WebP preview of `photo.jpg` and offer the full JPEG for
+download without storing two copies. Use `/image` to generate the preview on
+demand and `/raw` to serve the file unchanged.
+
+| Action | `GET` path for `photo.jpg` before signing |
 | --- | --- |
-| `preview_url` from the example | `200 image/webp` with `X-Result-Width` at most `320` and `X-Result-Height` in pixels |
-| Same path without the query, even after a successful request | `403` |
-| `sign(f"/photos/{obj}/raw", int(time.time()) + 300)` with `Range: bytes=0-9` | `206` with the first ten bytes and `Content-Range: bytes 0-9/{size}` |
+| Display unchanged | `/photos/cGhvdG8uanBn/raw` |
+| Download as `cover.jpg` | `/photos/cGhvdG8uanBn/raw/disposition:attachment,filename:Y292ZXIuanBn` |
+| Preview as WebP | `/photos/cGhvdG8uanBn/image/width:320,format:webp` |
 
-## Delivery reference
+Each path starts with `/{alias}/{object}`. Encode the entire UTF-8 object name,
+including any slashes, as unpadded Base64URL. Custom filenames use the same
+encoding, so `cover.jpg` becomes `Y292ZXIuanBn`.
 
-Use `GET /{alias}/{object}/raw`, `GET /{alias}/{object}/raw/{options}` or
-`GET /{alias}/{object}/image/{options}`. Reserve the query string for signing.
-
-A Bucket Alias matches `[a-z][a-z0-9-]{0,62}`. Encode the complete UTF-8 object
-name, including slashes, as **unpadded** Base64URL. Use the same encoding for a
-custom filename. Base64URL doesn't hide the name from recipients.
-
-Write options once each in this order, separated by literal commas. Use
-`key:value` without spaces. Omit unused options.
+Options go after `/raw/` or `/image/`, leaving the query string for
+[signing](#signing-urls). Separate `key:value` pairs with commas and keep them
+in the order below, skipping any you don't need.
 
 | Option | Applies to | Values |
 | --- | --- | --- |
-| `width`, `height` | Image | Maximum pixels per side, `1` to `8192`, without leading zeros |
-| `format` | Image | Required: `jpeg`, `png`, `webp` or `avif` |
-| `disposition` | Both | `inline` or `attachment` |
-| `filename` | Both | Complete filename without path separators or control characters. Match the output extension for images (`.jpg` or `.jpeg` for JPEG), or omit it to use the default. |
+| `width`, `height` | `/image` | Maximum pixels per side, `1` to `8192` without leading zeros |
+| `format` | `/image` | Required: `jpeg`, `png`, `webp` or `avif` |
+| `disposition` | Both | `inline` to display, `attachment` to download |
+| `filename` | Both | No path separators or control characters. For `/image`, omit the extension or match the output format. |
 
-### Raw files
+### Browser display and downloads
 
-Use `disposition:attachment` to force a download. Recognized JPEG, PNG, WebP,
-AVIF, GIF, MP4, WebM, MOV, MP3, M4A, AAC, Ogg, WAV, FLAC and PDF files default
-to inline display. Other types download as attachments and return `422` if you
-request `inline`. Omit `Content-Encoding` on stored objects or use `identity`.
+By default, the browser can display the preview inline. If the user saves it,
+the proxy suggests `photo.webp` through the `Content-Disposition` header:
 
-- A full `GET` returns `200`. A single range such as `bytes=10-99`, `bytes=10-`
-  or `bytes=-100` returns `206` with `Content-Range`. Malformed or multiple ranges
-  return the full file. An unsatisfiable range returns `416` with
-  `Content-Range: bytes */{size}`.
-- Use the strong `ETag` with `If-None-Match`, or `Last-Modified` with
-  `If-Modified-Since`. A match returns `304` before range handling.
-  `If-None-Match` takes precedence if you send both.
-- To resume a download, send `Range` and `If-Range` with the strong ETag or
-  exact modification date. A mismatch returns the full file.
+```http
+Content-Disposition: inline; filename="photo.webp"
+```
 
-### Image Transformations
+For `/raw`, the proxy checks the file contents rather than the extension. It
+allows inline display for JPEG, PNG, WebP, AVIF, GIF, MP4, WebM, MOV, MP3, M4A,
+AAC, Ogg, WAV, FLAC and PDF. Other files download as attachments. Requesting
+`disposition:inline` for those files returns `422`.
 
-Convert JPEG, PNG, WebP, AVIF, HEIC, GIF, TIFF, JPEG XL or static SVG to JPEG,
-PNG, WebP or AVIF. For animations and multipage files, you get a static image
-of the first frame or page. Use Raw to preserve the whole file or to serve BMP
-and ICO files.
+### Resizing and converting images
 
-The proxy corrects orientation, fits the image within your bounds without
-cropping or stretching, and strips metadata. Raster images keep their original
-size if smaller than the bounds. PNG, WebP and AVIF preserve transparency. JPEG
-uses a white background.
+The proxy corrects orientation, then fits the image within the requested bounds
+without cropping, stretching or padding. For a 1200 × 900 photo,
+`width:320,height:180,format:webp` produces a **240 × 180 WebP** because the
+photo reaches the height limit first. The response headers `X-Result-Width`
+and `X-Result-Height` report the actual dimensions.
 
-For SVG, specify `width` or `height` in the URL. You can scale up static UTF-8
-artwork with pixel dimensions or a `viewBox`. Omit text, scripts, stylesheets,
-embedded images and external resources.
-
-| Limit | Input | Output |
+| | Formats | Limits |
 | --- | --- | --- |
-| File size | 32 MiB | 10 MiB |
-| Dimensions | 16,384 pixels per side and 50 million pixels total | 8,192 pixels per side |
+| Input | JPEG, PNG, WebP, AVIF, HEIC, GIF, TIFF, JPEG XL, static SVG | 32 MiB, 50 MP, 16,384 px per side |
+| Output | JPEG, PNG, WebP, AVIF | 10 MiB, 8,192 px per side |
 
-Read `X-Result-Width` and `X-Result-Height` for the output dimensions. Image
-requests ignore ranges and conditional headers. A failed transformation returns
-an error instead of the Raw file.
+The proxy never enlarges raster images. SVG can scale up and requires at least
+one dimension. The proxy strips metadata from every output. PNG, WebP and AVIF
+preserve transparency, while JPEG uses a white background.
 
-### Errors
+For animations and multipage files, `/image` converts only the first frame or
+page. Use `/raw` to keep the whole sequence.
 
-The proxy returns JSON such as `{"error":"not_found"}` before streaming starts.
-Cloud CDN and the load balancer can return different error bodies. If a transfer
-stops after headers, check `outcome` in the proxy logs before retrying.
+### Seeking and resuming downloads
 
-| Status | Proxy error | Check |
-| --- | --- | --- |
-| `400` | `invalid_path` | Name encoding, option order and syntax |
-| `403` | `forbidden` | Public hostname, expiration, signing keys and scope |
-| `404` | `not_found` | Route, Bucket Alias and exact object name |
-| `405` | `method_not_allowed` | Use `GET` |
-| `416` | `range_not_satisfiable` | File size and byte offsets |
-| `422` | `unacceptable_delivery` | File format, size, dimensions, content encoding, Disposition and filename |
-| `500` | `internal_error` | Proxy logs |
-| `502` | `storage_failure` | Service account access and Cloud Storage availability |
-| `503` | `overloaded` | Retry after the `Retry-After` interval (2 seconds) |
-| `504` | `timeout` | Storage latency and image processing time |
+Only `/raw` supports byte ranges and conditional requests. To resume a download
+after 1,024 bytes, send `Range: bytes=1024-` with the previous response's `ETag`
+in `If-Range`. If the file changed, the proxy sends the full file so you can
+restart.
+
+| Request | Response |
+| --- | --- |
+| One valid range | `206` with `Content-Range`, or `416` if no bytes match |
+| Missing, malformed or multiple ranges | `200` with the full file |
+| `If-Range` | Full file unless the strong `ETag` or exact `Last-Modified` date matches |
+| `If-None-Match` or `If-Modified-Since` | `304` if unchanged, before ranges. `If-None-Match` takes precedence. |
+
+Cloud CDN may fetch a video in several ranges. If the Signed URL expires before
+it requests the next range, playback can stop.
+
+### Troubleshooting
+
+The proxy returns JSON errors such as `{"error":"not_found"}`. Cloud CDN and
+the load balancer may return different bodies.
+
+- **403:** Changing the path or options invalidates a full URL signature. Sign
+  the updated URL before retrying.
+- **422:** Check the file format and image limits. In Cloud Storage, leave the
+  object's `Content-Encoding` unset or use `identity` (no extra encoding).
+- **503:** The proxy is at capacity. Wait for the delay in `Retry-After` before
+  retrying.
